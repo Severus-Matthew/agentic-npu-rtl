@@ -1,5 +1,11 @@
 # Operation Metadata
 
+Call `build_architect_operation_metadata` with the architecture and
+interface contracts. Inspect the compiled operands, arithmetic, and
+lifecycle binding for each operation, and read any unrepresentable operation
+diagnostics. Use the [component map](../../operation/README.md) to find the
+numerical implementation behind a compiled profile.
+
 **Naming note:** this folder was renamed from the old
 `verifier_tool/operation/` metadata package to
 `verifier_tool/pool/operation_metadata/` so it is not confused with the
@@ -40,12 +46,12 @@ name-based guess.
 | `arithmetic_metadata.py` | The arithmetic sub-schema, its Architect-schema composer, and the compact-declaration → canonical-arithmetic compiler |
 | `arithmetic_metadata.schema.json` | The actual JSON Schema for `operations[].arithmetic`, including the two structured profiles described below |
 | `structured.py` | Explicit structured-profile compilation, revalidation of external resolved metadata, and integer input-domain checks |
-| `blocks.py` | Indexed GEMM/QK geometry, independent full-depth arithmetic, coverage classification, and external result-record assertion |
-| `softmax.py` | Full-row fixed-point softmax arithmetic, mask exclusion, explicit normalization and separate high-precision characterization |
+| `blocks.py` | Compatibility imports for [indexed block MatMul](../../operation/components/indexed_block_matmul/) |
+| `softmax.py` | Compatibility imports for [fixed-point softmax](../../operation/components/softmax/) |
 | `formula.py` | The safe compiler for formula-defined post-op stages. It translates contract syntax into Z3 IR and uses that same IR for golden evaluation; it never uses `eval`/`exec`. |
 | `io_metadata.py` | `data_objects[].serialization` schema (`dense_tensor` / `scalar` / `llm_extension` / `packed_encoding`) + validation + the wire-adapter support guard |
 | `packed_encoding.py` | The `packed_encoding` serialization kind: declaration validation and the encode-only `pack_words` engine (several logical elements folded into one physical container) |
-| `canonical.py` | Canonical job assembly + code-owned GEMM/QK/fixed-point-scale/binary-mask/sparse-attention golden traces, classifiers, and reachable coverage bins |
+| `canonical.py` | Compatibility imports and dispatch for canonical jobs, operation classifiers, and coverage bins |
 | `protocol.py` | `ReadyValidCaptureAdapter` — captures accepted logical values off real ready/valid, AXI4-Lite, full-AXI4 (multi-outstanding, ID-correlated), and `custom_mmio` transfers, including register-started (`control_plane_sequence`) jobs |
 
 For a register-started HLS-style job, `protocol.py` reconstructs each data
@@ -237,20 +243,10 @@ Key internal mechanics worth knowing before touching this file:
   *except* a duplicate `address_role=base` tag on the same object
   (`ambiguous_base_pointer`) and an object bound to the wrong kind of memory
   channel (`memory_channel_kind_mismatch`), both Architect-blocking diagnostics.
-- `render_architect_metadata_format() -> str` is what actually appears in the
-  Architect prompt: the static `architect_metadata_format.yaml` text plus the
-  rendered lifecycle policy pool (`lifecycle_policies.yaml` text, which lists
-  the `control_plane_sequence` / `observed_via_poll` choices), arithmetic schema,
-  and serialization schema (which includes `packed_encoding`) appended live, so
-  the prompt reflects the current enums even though the static YAML's own
-  serialization/lifecycle prose has not been updated for those kinds. The
-  `control_plane_sequence` declaration schema itself is **not** rendered into
-  the prompt. The prompt always reflects the current schema even if this
-  YAML file goes stale. See
-  `multigent/agents/architect.py::_build_architecture_task`'s
-  `VERIFIER_TOOL ARCHITECT METADATA FORMAT` section, and
-  [`../../ARCHITECT_INTEGRATION.md`](../../ARCHITECT_INTEGRATION.md) for what the
-  Architect must be required to emit.
+- `render_architect_metadata_format() -> str` combines the checked-in
+  format with the rendered lifecycle policy, control-plane sequence,
+  arithmetic, and object-serialization schemas. The Architect prompt uses
+  this renderer to describe the current options.
 - `validate_architect_operation_metadata(metadata)` is the structural gate:
   required top-level keys, `schema_version == 2`, a valid lifecycle policy
   (delegates to `lifecycle_policy_pool.resolve_lifecycle_policy`), every
@@ -580,20 +576,12 @@ requires the *accepted* physical words of a packed input to equal
 `pack_words(...)` of the planned canonical tensor before that tensor is used for
 the golden calculation; and `architect_metadata.py` derives
 `memory_mapping.elements_per_word` from `group_size * containers_per_word`. The
-real worked example is `benchmark/int8_gemm_hls_golden/build_contract.py`
-(A: one 512-bit container per word, 32 unsigned INT8 fields at `m*8`, upper 256
-bits zero; B: `N` decomposed into `N_tile x N_lane x N_offset`, sixteen 32-bit
-containers per word, each `(B[n1] << 18) + B[n0]` over signed fields, 27 bits
-used; word index is `K*4 + N_tile`, 256 words). Unit tests:
-`multigent/verifier_tool/tool_regression/unit/test_packed_encoding.py` (reference-encoder equality incl. the
-sign-extension-carry edge case, and each rejection rule above). Do not confuse
-this with `test_packed_memory_output.py`, which covers ordinary sub-word
-`dense_tensor` outputs (several narrow elements per bus word).
+packed encoding layout comes from the declared container and field geometry.
 
 ## `canonical.py` — canonical jobs and GEMM classification
 
-This is the only place that actually *evaluates* observed DUT behavior against
-the compiled arithmetic metadata to produce semantic coverage classes. Its
+This module dispatches compiled jobs to their component classifiers. The
+model supplies arithmetic and trace boundaries for the accepted logical inputs. Its
 `_classify_integer_matrix_multiply` and
 `operation/stimulus/stimulus_generator.py`'s `evaluate_canonical_operation`
 (which computes the *golden/expected* result for stimulus generation) both
@@ -771,14 +759,11 @@ interface contract, and on every sampled snapshot where a channel's bound
   `signed`, truncating to the binding's expected element count.
 
   **Update**: driving BFMs now exist for both full AXI4 and `custom_mmio` —
-  `protocol/stimulus/drivers/axi4_outstanding.py::execute_axi4_memory_job`,
+  `protocol/components/axi4/driver.py::execute_axi4_memory_job`,
   built on the `cocotbext-axi` dependency's low-level channel primitives plus
   a seeded-random completion scheduler
-  (`protocol/stimulus/drivers/_completion_scheduler.py::RandomCompletionScheduler`), proven
-  against a real Verilator simulation in
-  `multigent/verifier_tool/tool_regression/rtl/test_axi4_outstanding_drive.py` (a request issued second
-  is driven to complete *before* one issued first, deterministically from a
-  fixed seed). `orchestration/campaign.py::automatic_campaign_support` now
+  (`protocol/_shared/completion_scheduler.py::RandomCompletionScheduler`).
+  `orchestration/campaign.py::automatic_campaign_support`
   reports `axi4` bindings as automatable only when the required
   `protocol_capabilities` and physical AWID/ARID/BID/RID fields are bound.
   `_run_axi4_operation_campaign` drives every generated case through it for
@@ -788,13 +773,7 @@ interface contract, and on every sampled snapshot where a channel's bound
   AXI4 manager groups. See
   [`protocol/stimulus/README.md`](../../protocol/stimulus/README.md) for the
   exact mechanism, including legal unaligned INCR starts and byte-lane
-  reconstruction. Coverage/qualification status is tracked in the executable
-  [`../../tool_regression/qualification/ledger.json`](../../tool_regression/qualification/ledger.json):
-  an entry is only
-  strictly qualified when a frozen-contract/generated-TB mutant fails for the
-  intended reason and the corrected RTL passes every required bin; earlier
-  smoke-level runs are not counted, and rows are marked one at a time (see the
-  matrices for the current state).
+  reconstruction.
   `custom_mmio` bindings are automatable too — see
   the section immediately below for the exact reusable-`RandomCompletionScheduler`
   mechanism and where `orchestration/campaign.py` drives it.
@@ -820,10 +799,7 @@ only three generic channel kinds instead of AXI4's five:
 A group is one direction only (a `request`+`data` pair) — unlike AXI4, a
 `custom_mmio` group has no distinct kind names for read vs. write, so a
 design wanting both directions on what is conceptually "one port" declares
-two `custom_mmio` groups (see `multigent/verifier_tool/tool_regression/unit/test_custom_mmio_protocol.py`
-for a worked example using channel/signal names — `req_out`, `dat_in`,
-`wreq_out`, `wdat_out`, `ack_in` — that look nothing like AXI, proving the
-binding is matched purely by tag, never by spelling). The `response` channel
+two `custom_mmio` groups. The binder uses channel and field tags. The `response` channel
 is **optional on writes**: a custom protocol that signals write completion by
 simply accepting onto the `data` channel (no separate ack channel at all)
 declares no `response` kind, and `_attach_standard_memory_mappings` records
@@ -840,7 +816,7 @@ resolved on every bound object — unlike `axi4`/`axi4_lite`, it does not also
 require `protocol_capabilities` (`max_outstanding`, `address_bins`, …), since
 custom_mmio's channel vocabulary has no AxPROT/WSTRB-style signals to bin that
 coverage on. The actual drive is
-`protocol/stimulus/drivers/custom_mmio.py::execute_custom_mmio_read_job`/
+`protocol/components/custom_mmio/driver.py::execute_custom_mmio_read_job`/
 `execute_custom_mmio_write_job` — both directions, multi-beat reads via an
 optional `len` field, reusing the protocol-neutral
 `drivers/_completion_scheduler.py::RandomCompletionScheduler` and
@@ -886,15 +862,6 @@ migration for old frozen contracts — a pre-existing contract missing
 `arithmetic` or `serialization` must be revised explicitly, never defaulted.
 Full external `verification_metadata` must be explicit and may not be supplied
 alongside compact `arithmetic` on the same operation.
-
-Test fixtures explicitly state their intended semantics; production code never
-borrows fixture defaults. The test suite
-(`multigent/verifier_tool/tool_regression/unit/test_operation_arithmetic_metadata.py`,
-`test_canonical_operation.py`, `test_lifecycle_policy_pool.py`) covers missing
-fields, invalid references, unsupported math, extension delegation,
-serialization, accumulator/result width differences, conversion order, and
-revision preservation — these are local unit tests, not evidence of a
-successful live Architect/Verifier API trial.
 
 ## Structured operation contracts
 

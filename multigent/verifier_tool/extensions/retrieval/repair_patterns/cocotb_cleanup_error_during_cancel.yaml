@@ -1,0 +1,10 @@
+api: cocotb.task.Task.cancel
+source_match: runtime_diagnostic
+exception_type: RuntimeError
+detail_pattern: "Task was cancelled, but raised a different exception of type <class '[^'\r\n]+'> during cancellation"
+source_designs: [axi_id_flat, axi_id_namespace_remapper, obi_atop_flat, obi_atomic_memory_resolver, reduction_layer, replicated_u16_reduction]
+symptom: A task raises a different exception while being cancelled.
+applies_when: Cocotb reports a failure during cancellation with a different exception type.
+confirm: Inspect both the first test or peer failure and the exception raised during unwind. Check cleanup scheduling, late DUT writes, and ownership of shared state.
+repair: Keep cleanup bounded, allow the cancelled task to propagate cancellation, and preserve the primary failure. If cleanup must drive DUT signals, start it from a writable boundary and preserve any already captured evidence.
+limit: The cancellation wrapper identifies the stage and an exception type. Determine the underlying failing statement before making an additional correction.

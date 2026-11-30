@@ -1,0 +1,10 @@
+api: multigent.verifier_tool.OperationSolverDAG.generate
+source_match: runtime_diagnostic
+exception_type: SolverDAGError
+detail_pattern: 'OperationSolverDAG replay callback must accept \(stimulus, target\)'
+source_designs: [obi_atop_flat, obi_atomic_memory_resolver, reduction_layer, replicated_u16_reduction, tlul_sram_flat, tlul_sram_integrity_adapter]
+symptom: The replay callable cannot accept the two positional arguments supplied by the solver.
+applies_when: OperationSolverDAG.generate has decoded a SAT candidate and reports a replay signature mismatch.
+confirm: Separate decode, which receives the assignment mapping, from replay, which receives the decoded stimulus and the requested target ID.
+repair: Accept replay(stimulus, target) and return a bool from a concrete legal-input check and an independently evaluated predicate for that target. Verify that legal stimulus satisfying another predicate is rejected for the requested target.
+limit: Diagnose errors inside a correctly bound callback from its own traceback. Credit DUT coverage only from simulator evidence.

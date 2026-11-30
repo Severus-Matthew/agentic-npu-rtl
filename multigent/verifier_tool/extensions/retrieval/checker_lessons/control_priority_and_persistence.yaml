@@ -1,0 +1,9 @@
+id: check.control_priority_and_persistence
+evidence: checker_counterexample
+domains: [lifecycle]
+query: 'priority|terminal|sticky|fatal|error lock|disable'
+source_designs: [csrng_cmd_flat, csrng_command_lifecycle, csrng_main_sm]
+applies_when: Disable or a fault condition can coincide with a normal transition, or a state is terminal until reset.
+check: Evaluate the contract's priority before selecting a transition. Check every settled sample in the terminal epoch through reset.
+stimulus: Exercise overlapping conditions and a trace that reaches the terminal state but leaves it without reset. Only the first legal priority outcome and the persistent state satisfy the obligation.
+limit: Resume and clear conditions are explicit contract semantics.

@@ -1,29 +1,45 @@
 # Lifecycle Domain
 
-One of `verifier_tool`'s three verification domains (`protocol`, `lifecycle`,
-`operation` — see [`../README.md`](../README.md) for the full architecture
-narrative). This folder holds the **complete, independent implementation of
-lifecycle-level verification** — job acceptance, busy/completion/error
-behavior, reset disposition — split by verification type into its three
-subfolders:
+The lifecycle domain checks job acceptance, status, retirement, and reset from
+observed events. Each behavior has an owning package under
+[`components/`](components/).
 
-- [`assertion/`](assertion/README.md) — lifecycle temporal assertion catalog
-  and runtime checkers, including the stateful AXI4-Lite tracker that turns
-  register transactions into JOB_START / JOB_COMPLETE events.
-- [`coverage/`](coverage/README.md) — lifecycle coverage plan/templates.
-- [`stimulus/`](stimulus/README.md) — command-channel driving
-  (`drive_accepted_command`), register-mapped job start/completion over an
-  AXI4-Lite control bus (`drive_control_plane_sequence`, for operations whose
-  lifecycle policy selects `control_plane_sequence`), and lifecycle scenario
-  planning. Depends on
-  [`../protocol/README.md`](../protocol/README.md)'s generic ready/valid
-  primitives (`protocol/stimulus/cocotb.py`) to actually drive the command
-  channel's wires — the one deliberate cross-domain dependency in this whole
-  three-domain split, documented in `stimulus/README.md`.
+| Component | Behavior |
+|---|---|
+| [Command](components/command/) | Accepted commands, legal encodings, overlap, and command scenarios |
+| [Control-plane sequence](components/control_plane_sequence/) | Register action execution and observed job start and completion |
+| [Reset](components/reset/) | Reset state, in-flight abort, and checked recovery |
+| [Retirement](components/retirement/) | Final results, memory acknowledgements, and completed jobs |
+| [Status](components/status/) | Busy, completion pulses, and error behavior |
 
-None of the three subfolders here depends on either of the other two for
-their *own* domain's logic — each independently consumes the Lifecycle
-Feature Plan built by `build_lifecycle_feature_plan()` (see
-[`../pool/feature_plans/README.md`](../pool/feature_plans/README.md)) and the
-policy choices resolved by
-[`../pool/lifecycle_policy_pool/README.md`](../pool/lifecycle_policy_pool/README.md).
+The [assertion](assertion/README.md), [coverage](coverage/README.md), and
+[stimulus](stimulus/README.md) entry points apply the
+[Lifecycle Feature Plan](../pool/feature_plans/README.md) and
+[frozen lifecycle policies](../pool/lifecycle_policy_pool/README.md).
+The command and control-plane components reuse the protocol domain's
+[ready/valid driver](../protocol/components/ready_valid/driver.py) and
+[AXI4-Lite control probes](../protocol/components/axi4_lite/control_probes.py).
+
+An accepted ready/valid command is observed at its transfer edge. The shared
+[command legality evaluator](components/command/legality.py) checks declared
+opcode membership and base-address alignment. The `command_legality` bins
+record the accepted opcode. Job acceptance requires the full legality decision,
+and the `job_lifecycle.active` bin needs sampled busy or observable job progress.
+The same legality rules select directed rejection cases and associate captured
+command events with checked jobs.
+
+## Binding a different job lifecycle
+
+Choose the acceptance, completion, reset, and timing rules in the
+[lifecycle policy](../pool/lifecycle_policy_pool/README.md). A streaming
+operation can bind job boundaries to accepted input and output transfers.
+A register-started operation can bind them to a control-plane sequence.
+An explicit command binding supplies its own legal encodings and acceptance
+conditions. Each strategy feeds the same plan and observation interfaces.
+
+Keep the assertion, coverage sampler, and stimulus construction in their
+respective files within the owning component. For a new lifecycle rule,
+identify the trigger and the terminal event, then check their ordering,
+reset epoch and observable effects. A reset assertion alone establishes a
+reset observation. An abort or recovery bin also needs the pending work and
+post-reset evidence specified by the contract.

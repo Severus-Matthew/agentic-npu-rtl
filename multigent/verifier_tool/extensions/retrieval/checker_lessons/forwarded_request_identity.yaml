@@ -1,0 +1,8 @@
+id: check.forwarded_request_identity
+domains: [protocol]
+query: 'forward|remap|bridge|translation|response association|ownership'
+source_designs: [apb_cross_clock, apbxclk, obi_to_apb, obi_to_apb_bridge, obi_to_apb_flat_wrapper, wbxclk, wishbone_cross_clock]
+applies_when: An accepted upstream request is forwarded or translated to a downstream port.
+check: Use an independent queue of accepted upstream requests. Match downstream address, direction, payload, byte enables and sidebands according to the declared mapping. Check response identity and error against the matched downstream completion.
+stimulus: Vary each checked field independently across adjacent requests so stale, inverted, or cross-associated fields are distinguishable.
+limit: Use the contract mapping for fields that may legally change. Stability alone does not establish forwarding correctness.

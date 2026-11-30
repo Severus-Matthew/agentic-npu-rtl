@@ -1,0 +1,8 @@
+id: check.response_phase_and_accounting
+domains: [protocol, lifecycle]
+query: 'completion|response.{0,20}phase|outstanding|retire|command.accept|\bstart\b'
+source_designs: [apb_cross_clock, apbxclk, dma, dma_flat_wrapper, gemm_golden, hmac, hmac_flat_wrapper, int8_gemm, int8_gemm_hls_golden, obi_to_apb, obi_to_apb_bridge, obi_to_apb_flat_wrapper, opentitan_dma_abort_and_chunking, opentitan_hmac_context_switch, wbxclk, wishbone_cross_clock]
+applies_when: A public result, status, or response depends on one or more prerequisite events.
+check: Record prerequisite transfers by job, transaction, and epoch. Reject early, unmatched, duplicate, or stale completion, and use a contract bound to check missing progress.
+stimulus: Hold a prerequisite, then release it and observe the next public phase before driving the following event. Include a fresh job after completion.
+limit: Some completions are sticky status reads instead of pulses. Use the declared observation.

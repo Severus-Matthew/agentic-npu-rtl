@@ -39,11 +39,12 @@ def render_operation_assertion_lines(
         "    expected_value = _contract_normalize_verification_value(expected, 'expected')",
         "    observed_value = _contract_normalize_verification_value(observed, 'observed')",
         "    # OPERATION ASSERTION [central_golden_equivalence]",
-        "    assert observed_value == expected_value, (",
+        "    assert _contract_operation_outputs_match(CONTRACT_OPERATION_METADATA, operations, expected_value, observed_value), (",
         "        'central golden operation assertion failed; operations=' + repr(operations)",
         "        + '; features=' + repr({name: CONTRACT_OPERATION_ASSERTION_FEATURES.get(name, ()) for name in operations})",
         "        + '; label=' + repr(label) + '; expected=' + repr(expected_value)",
         "        + '; observed=' + repr(observed_value)",
+        "        + '; logical numeric outputs must be integers or nested lists/tuples under each output name; dictionary payloads stay exact and do not receive raw-LSB tolerance'",
         "    )",
     ]
     for operation, features in operation_features.items():

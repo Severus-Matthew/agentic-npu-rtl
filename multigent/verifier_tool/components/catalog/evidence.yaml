@@ -1,0 +1,45 @@
+schema_version: 1
+components:
+  - id: lifecycle.evidence.reset_epochs
+    component_type: evidence_adapter
+    abi: reset_epoch_partition_v1
+    entrypoint: multigent.verifier_tool.orchestration.epochs:partition_reset_epochs
+    domains: [protocol, lifecycle]
+    execution_owner: verifier_extension
+    description: Partition already captured public snapshots at observed reset assertion and release boundaries; retain all startup and incomplete-reset evidence without treating old terminal status as a new job.
+    supported_profiles: ['*']
+    capabilities: [reset_epochs, epoch_partition]
+    tags: [runtime_evidence, temporal, reset]
+    match_terms: [reset epoch, reset recovery, restart, sticky terminal, stale completion]
+    limitations: [One ordered clock trace only; requires observed reset assertion and release; does not establish job acceptance or completion or grant assertion or coverage credit; callers must account for every epoch and incomplete work.]
+    auto_reuse: false
+  - id: protocol.monitor.public_port_trace
+    component_type: runtime_monitor
+    abi: public_port_trace_v1
+    entrypoint: multigent.verifier_tool.orchestration.evidence:capture_public_port_trace
+    domains: [protocol, lifecycle]
+    execution_owner: verifier_extension
+    description: Capture a bounded flat public-port cycle trace concurrently around one stimulus coroutine, primed before stimulus; no custom protocol-event profile required.
+    supported_profiles: ['*']
+    capabilities: [cycle_trace, runtime_evidence]
+    tags: [runtime_evidence, temporal]
+    match_terms: [cycle trace, concurrent monitor, busy, completion, reset, public port, sampled cycles]
+    limitations:
+      - Single rising-edge domain; caller starts Clock and reset; raw unsigned public values; does not invent trigger or transaction fields and does not implement residual assertions.
+      - Each clock binding is an alternative one-domain observation. A trace sampled in one domain can miss another domain's accepting pulse; multiple bindings do not automatically create concurrent, correlated capture.
+    auto_reuse: false
+
+  - id: lifecycle.driver.checked_ready_valid_job
+    component_type: lifecycle_driver
+    abi: checked_ready_valid_job_v1
+    entrypoint: multigent.verifier_tool.orchestration.evidence:execute_checked_ready_valid_job
+    domains: [protocol, lifecycle]
+    execution_owner: verifier_extension
+    description: Activate and complete one supported canonical ready/valid job, observe completion after output retirement, then record accepted inputs and outputs against the code-owned golden.
+    supported_profiles: [ready_valid]
+    required_architecture_sections: [operations]
+    capabilities: [job_acceptance, completion, stall_schedule, runtime_evidence]
+    tags: [command, completion, runtime_evidence]
+    match_terms: [complete job, activation, completion, busy, accepted output, checked stimulus, first input before command, output stall]
+    limitations: [Caller owns Clock and reset; only serialized ready/valid operations with a supported golden and one result object; not a new-feature checker or coverage classifier.]
+    auto_reuse: false

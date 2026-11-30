@@ -8,6 +8,8 @@ from typing import Any
 
 import yaml
 
+from ..catalog_sources import resolve_families
+
 
 OPERATION_ASSERTION_CATALOG_PATH = Path(__file__).with_name("assertions.yaml")
 
@@ -17,6 +19,7 @@ def load_operation_assertion_catalog() -> dict[str, Any]:
     raw = yaml.safe_load(OPERATION_ASSERTION_CATALOG_PATH.read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or not isinstance(raw.get("families"), dict):
         raise ValueError("Operation assertion taxonomy must contain families")
+    raw["families"] = resolve_families(raw["families"])
     for family, spec in raw["families"].items():
         executable = spec.get("external_invariants", [])
         if not isinstance(executable, list) or not all(isinstance(name, str) and name for name in executable):

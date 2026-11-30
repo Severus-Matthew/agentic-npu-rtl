@@ -1,5 +1,10 @@
 # Deterministic Contract Reviewer preflight
 
+Start with `review_contract_deterministically(architecture, interface)`
+from the public facade. It checks declarations and compiles the plans needed
+to expose unusable bindings early. Use `resolve_extension_reuse` when the
+caller needs only the reusable behaviors for the extension worklist.
+
 This package is the tool-owned validation boundary for the future Contract
 Reviewer stage. It makes no model/API call, does not edit contracts, and does not
 implement pool promotion.

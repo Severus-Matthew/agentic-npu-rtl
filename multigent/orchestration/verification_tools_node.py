@@ -8,6 +8,8 @@ from typing import Any
 
 from multigent.verifier_tool import (
     HISTORY_FILE,
+    build_extension_coverage_plan,
+    build_feature_extension_manifest,
     build_interface_coverage_plan,
     merge_coverage_plans,
     operation_plan_for_tests,
@@ -15,13 +17,29 @@ from multigent.verifier_tool import (
 )
 from multigent.agents.base import AgentRuntimeError
 from multigent.intake.request_builder import WORKSPACE_ROOT
-from multigent.tools.cocotb_runner import run_cocotb_regression
+from dataclasses import dataclass
+from multigent.tools.cocotb_runner import run_cocotb_regression, run_cold_cocotb_regression
 from multigent.tools.verilator import run_verilator_lint
 
 from .state import HardwareDesignState
 
 
-def verification_tools_node(state: HardwareDesignState) -> dict[str, Any]:
+@dataclass(frozen=True)
+class PinnedRTLInputs:
+    """Explicit local build inputs for a pre-existing RTL checkpoint."""
+
+    root: Path
+    top: str
+    sources: tuple[Path, ...]
+    include_dirs: tuple[Path, ...] = ()
+    language: str = "1800-2017"
+    timescale_override: str | None = None
+    cold_process_per_module: bool = False
+    simulation_seed: int | None = None
+
+
+def verification_tools_node(state: HardwareDesignState, *,
+                            rtl_inputs: PinnedRTLInputs | None = None) -> dict[str, Any]:
     """Run deterministic lint/elaboration first, then full cocotb regression."""
 
     if state.get("verifier_status") != "VERIFICATION_READY":
@@ -43,10 +61,23 @@ def verification_tools_node(state: HardwareDesignState) -> dict[str, Any]:
     verification_dir.mkdir(parents=True, exist_ok=True)
 
     top_module = str(plan["top_module"])
+    lint_inputs = {}
+    sim_inputs = {}
+    run_regression = run_cocotb_regression
+    if rtl_inputs is not None:
+        if top_module != rtl_inputs.top:
+            raise AgentRuntimeError("Verification plan top does not match the pinned RTL top")
+        rtl_dir = rtl_inputs.root
+        lint_inputs = dict(source_files=rtl_inputs.sources, include_dirs=rtl_inputs.include_dirs,
+                           hdl_language=rtl_inputs.language)
+        sim_inputs = {**lint_inputs, "timescale_override": rtl_inputs.timescale_override}
+        if rtl_inputs.cold_process_per_module:
+            run_regression = run_cold_cocotb_regression
     lint = run_verilator_lint(
         rtl_dir=rtl_dir,
         top_module=top_module,
         report_path=verification_dir / f"verilator-lint-{tag}.json",
+        **lint_inputs,
     )
 
     aggregate: dict[str, Any] = {
@@ -94,6 +125,15 @@ def verification_tools_node(state: HardwareDesignState) -> dict[str, Any]:
     test_modules = [str(item) for item in plan["regression_groups"]["full"]]
     frozen = state["verification_context"]["frozen_architecture"]
     verifier_result = state.get("verifier_result") or {}
+    # Rebuild from the reviewed candidate, using the same extension compiler as
+    # Verifier persistence. Omitting this branch drops required runtime bins.
+    extension_manifest = build_feature_extension_manifest(
+        frozen["architecture_contract"],
+        verifier_result.get("feature_extensions", []),
+        source_files=[*verifier_result.get("reference_files", []),
+                      *verifier_result.get("test_files", [])],
+        interface=frozen["interface_contract"],
+    )
     coverage_plan = merge_coverage_plans(
         build_interface_coverage_plan(
             frozen["interface_contract"]
@@ -103,21 +143,25 @@ def verification_tools_node(state: HardwareDesignState) -> dict[str, Any]:
             [item["content"] for item in verifier_result.get("test_files", [])],
             frozen["architecture_contract"], frozen["interface_contract"],
         ),
+        build_extension_coverage_plan(extension_manifest),
     )
     coverage_plan["requirements"] = {
+        "randomized_stimulus_enabled": state["verification_context"]["verification_policy"].get(
+            "randomized_stimulus_enabled", True),
         "randomized_transactions_minimum": int(
             state["verification_context"]["verification_policy"].get(
                 "randomized_transactions_minimum", 0
             )
         )
     }
-    simulation = run_cocotb_regression(
+    simulation = run_regression(
         rtl_dir=rtl_dir,
         top_module=top_module,
         tests_dir=tests_dir,
         reference_dir=reference_dir,
         test_modules=test_modules,
-        seed=int(plan["seed"]),
+        seed=(rtl_inputs.simulation_seed if rtl_inputs is not None and rtl_inputs.simulation_seed is not None
+              else int(plan["seed"])),
         build_dir=verification_dir / "build" / tag,
         report_path=verification_dir / f"cocotb-{tag}.json",
         timeout_seconds=int(plan["timeout_seconds"]),
@@ -125,6 +169,7 @@ def verification_tools_node(state: HardwareDesignState) -> dict[str, Any]:
         coverage_report_path=verification_dir / f"functional-coverage-{tag}.json",
         stimulus_ledger_report_path=verification_dir
         / f"stimulus-ledger-{tag}.json",
+        **sim_inputs,
     )
     stimulus_history = rebuild_stimulus_history(verification_dir)
     history_summary = {
@@ -196,6 +241,7 @@ def _state_update(
     return {
         "verification_status": verification_status,
         "verification_evidence": evidence,
+        "debugger_verifier_findings": [],
         "failure_class": failure_class,
         "status": status,
         "needs_regression": verification_status != "PASS",

@@ -2,6 +2,7 @@
 import ast
 import hashlib
 import json
+import os
 import re
 import shutil
 import xml.etree.ElementTree as ET
@@ -9,7 +10,10 @@ from pathlib import Path
 from multigent.intake.request_builder import WORKSPACE_ROOT, build_verification_context
 from multigent.verifier_tool import (
     HISTORY_FILE,
+    build_extension_coverage_plan,
+    build_feature_extension_manifest,
     build_interface_coverage_plan,
+    execution_failure_feedback,
     findings_from_coverage,
     findings_from_validation_error,
     merge_coverage_plans,
@@ -18,18 +22,31 @@ from multigent.verifier_tool import (
     verifier_stimulus_history_view,
 )
 from multigent.tools.vivado import digest, write_json
+from multigent.verifier_tool.generation import CHECKPOINT_KEY, OPTIONS_KEY
 
 
 def hashes(root):
     root = Path(root)
     return {p.relative_to(root).as_posix():digest(p) for p in sorted(root.rglob('*'))
-            if p.is_file() and '__pycache__' not in p.parts and p.suffix in {'.sv','.py','.yaml','.json'}}
+            if p.is_file() and '__pycache__' not in p.parts and p.suffix in {'.v','.sv','.py','.yaml','.json'}}
 
 
 def inputs(state):
     return {'architecture':hashes(state.get('architecture_dir',WORKSPACE_ROOT/'architecture')),
             'rtl':hashes(WORKSPACE_ROOT/'rtl'), 'tests':hashes(WORKSPACE_ROOT/'tests'),
             'reference':hashes(WORKSPACE_ROOT/'reference')}
+
+
+def _review_taxonomy_files(root: Path) -> list[Path]:
+    """Enumerate production verification definitions, including component modules."""
+    excluded = {"tool_regression", "local_results", "attempts", "snapshots", "__pycache__"}
+    sources = []
+    for directory, children, names in os.walk(root):
+        children[:] = [name for name in children if name not in excluded and not name.startswith(".")]
+        sources.extend(path for name in names
+                       if name.endswith((".py", ".yaml", ".json"))
+                       and (path := Path(directory) / name).is_file())
+    return sorted(sources)
 
 
 def review_definition_hashes(state, artifact_hashes=None):
@@ -40,17 +57,7 @@ def review_definition_hashes(state, artifact_hashes=None):
     result['operation_coverage'] = hashlib.sha256(json.dumps(coverage, sort_keys=True).encode()).hexdigest()
     code_root = Path(__file__).resolve().parents[1]
     verifier_tool = code_root / 'verifier_tool'
-    sources = [
-        *sorted(verifier_tool.rglob('*.yaml')),
-        verifier_tool / 'orchestration/runtime.py',
-        verifier_tool / 'orchestration/cocotb_model.py',
-        verifier_tool / 'operation/coverage/plan.py',
-        verifier_tool / 'operation/coverage/sampling.py',
-        verifier_tool / 'protocol/assertion/generator.py',
-        verifier_tool / 'operation/assertion/generator.py',
-        verifier_tool / 'orchestration/instrumentation.py',
-        verifier_tool / 'operation/stimulus/stimulus_generator.py',
-    ]
+    sources = _review_taxonomy_files(verifier_tool)
     result['taxonomy_and_monitor'] = {path.relative_to(code_root).as_posix(): digest(path) for path in sources}
     return result
 
@@ -94,6 +101,9 @@ def guarded(name, node):
             if name == 'synthesis' and before != state.get('verified_hashes'):
                 raise ValueError('Candidate artifacts changed since deterministic verification')
             update = node(state)
+            if name == 'verification_tools':
+                from .stimulus_closure import record_closure_run
+                update.update(record_closure_run(state, update))
             after = inputs({**state,**update})
             permitted = {'architect':{'architecture'},'rtl_generator':{'rtl'},'verifier':{'tests','reference'}}.get(name,set())
             for owned in before:
@@ -126,9 +136,22 @@ def _patchable_verifier_result(value):
 
 
 def _requires_feature_extension_source_repair(validator_error):
-    """A bundle/source mismatch cannot be represented by the local patch schema."""
+    """Choose source completion when extension bundle changes may be required."""
 
     message = str(validator_error)
+    prefix = "Invalid Verifier feature extensions: "
+    if message.startswith(prefix):
+        findings = message.removeprefix(prefix).split("; ")
+        # The component is already bound. Enforcing its result only changes
+        # the executable caller, which the local patch schema can represent.
+        return not all(
+            re.fullmatch(
+                r"feature_extensions\[\d+\] component '[^']+' result field '[^']+' "
+                r"is not asserted by a reachable test",
+                finding,
+            )
+            for finding in findings
+        )
     return any(marker in message for marker in (
         "Invalid Verifier feature extensions:",
         "Source completion must replace exactly the planned files",
@@ -147,9 +170,11 @@ def _local_review(context):
 
 
 def verification_repair_node(state):
-    # Do not transmit Debugger prose/logs/source-derived facts to independent Verifier.
-    context = build_verification_context(user_request=state['user_request'],
-                                         architecture_dir=Path(state['architecture_dir']))
+    # Keep general Debugger diagnosis and RTL out of the independent Verifier prompt.
+    from multigent.intake.request_builder import refresh_verification_context
+    from multigent.verifier_tool.tb_validation.debugger_feedback import findings_from_debugger
+    from .stimulus_closure import has_measured_coverage_gap
+    context = refresh_verification_context(state, context_factory=build_verification_context)
     if state.get('verifier_review_status') == 'VERIFIER_REPAIR_REQUIRED':
         review = state['verifier_review_result']
         context['deterministic_validation_review'] = {
@@ -189,6 +214,22 @@ def verification_repair_node(state):
     if state.get('verifier_status') == 'SEMANTIC_VALIDATION_FAILED':
         errors = state.get('errors', [])
         validator_error = str(errors[-1]) if errors else 'unknown semantic validation error'
+        checkpoint = state.get('verifier_domain_checkpoint')
+        if isinstance(checkpoint, dict):
+            # Partial domain artifacts are not a complete Verifier draft and
+            # must never be fed into whole-TB source completion. The agent
+            # revalidates the checkpoint's identity, hashes and completed parts.
+            context[CHECKPOINT_KEY] = checkpoint
+            context[OPTIONS_KEY] = checkpoint['options']
+            return {
+                'verification_context': context,
+                'verifier_revision': state.get('verifier_revision', 0) + 1,
+                'verifier_status': 'PENDING', 'verification_status': 'PENDING',
+                'verifier_review_status': 'PENDING', 'verifier_review_result': None,
+                'verifier_review_hashes': {}, 'needs_regression': True,
+                'history': [{'stage': 'verification_repair', 'status': 'DOMAIN_GENERATION_CORRECTION',
+                             'pending_domain': checkpoint.get('pending_domain'), 'validator_error': validator_error}],
+            }
         missing_concepts = _extract_missing_concepts(validator_error)
         previous_draft = state.get('verifier_draft')
         previous_context = state.get('verification_context')
@@ -199,6 +240,33 @@ def verification_repair_node(state):
             previous_hits = previous_context.get('coverage_closure_review')
             if isinstance(previous_hits, dict):
                 context['coverage_closure_review'] = previous_hits
+        previous_source_review = (
+            previous_context.get('semantic_validation_review')
+            if isinstance(previous_context, dict) else None
+        )
+        if (
+            _patchable_verifier_result(previous_draft)
+            and isinstance(previous_source_review, dict)
+            and previous_source_review.get('validator_error')
+            and _local_review(previous_context) is None
+            and validator_error.startswith("verifier response status was 'incomplete':")
+        ):
+            context['semantic_validation_review'] = {
+                **previous_source_review,
+                'previous_verifier_output': previous_draft,
+                'response_delivery_error': validator_error,
+            }
+            return {
+                'verification_context': context,
+                'verifier_revision': state.get('verifier_revision', 0) + 1,
+                'verifier_status': 'PENDING', 'verification_status': 'PENDING',
+                'needs_regression': True,
+                'history': [{
+                    'stage': 'verification_repair',
+                    'status': 'SOURCE_RESPONSE_RETRY',
+                    'response_delivery_error': validator_error,
+                }],
+            }
         if (
             _patchable_verifier_result(previous_draft)
             and _requires_feature_extension_source_repair(validator_error)
@@ -402,19 +470,42 @@ def verification_repair_node(state):
     functional_coverage = cocotb_evidence.get('functional_coverage')
     previous_result = state.get('verifier_result')
     if _patchable_verifier_result(previous_result):
-        failure_excerpt = _first_cocotb_failure_excerpt(cocotb_evidence.get('stdout'))
-        if not failure_excerpt:
-            failure_excerpt = _first_xunit_failure_excerpt(cocotb_evidence.get('results_xml'))
-        is_coverage_failure = state.get('verification_status') == 'COVERAGE_FAILURE'
-        if is_coverage_failure and isinstance(functional_coverage, dict):
+        simulation_feedback = execution_failure_feedback(cocotb_evidence)
+        runtime_evidence = {'simulation': simulation_feedback}
+        coverage_correction = (
+            state.get('verification_status') == 'COVERAGE_FAILURE'
+            or state.get('verification_status') == 'PASS' and has_measured_coverage_gap(state)
+        ) and isinstance(functional_coverage, dict)
+        debugger_findings = state.get('debugger_verifier_findings') if (
+            state.get('debugger_status') == 'VERIFICATION_REPAIR_REQUIRED'
+        ) else None
+        if debugger_findings:
+            sources = {f'{owner}/{Path(item["path"]).name}': item['content']
+                       for owner, field in (('tests', 'test_files'), ('reference', 'reference_files'))
+                       for item in previous_result[field]}
+            findings = findings_from_debugger(
+                debugger_findings, simulation=cocotb_evidence, sources=sources,
+                operation_coverage=previous_result.get('operation_coverage', []),
+            )
+            correction_status = 'DEBUGGER_VERIFIER_CORRECTION'
+        elif coverage_correction:
             findings = findings_from_coverage(functional_coverage)
             correction_status = 'COVERAGE_LOCAL_CORRECTION'
         else:
-            evidence = failure_excerpt or str(cocotb_evidence.get('worker_error') or 'Verifier-owned simulation failure')
+            evidence = next((record['detail'] for record in (simulation_feedback.get('failure_evidence') or ())
+                             if isinstance(record, dict) and record.get('detail')), None)
+            if not evidence:
+                evidence = _first_cocotb_failure_excerpt(simulation_feedback.get('stdout'))
+            if not evidence:
+                xunit_excerpt = _first_xunit_failure_excerpt(cocotb_evidence.get('results_xml'))
+                if xunit_excerpt:
+                    evidence = execution_failure_feedback({'diagnostic': xunit_excerpt})['diagnostic']
+                    runtime_evidence['first_failure_excerpt'] = evidence
+            evidence = evidence or simulation_feedback.get('worker_error') or 'Verifier-owned simulation failure'
             findings = [{
                 'category': 'INVALID_ASSERTION',
                 'requirement': 'The generated testbench must drive, await, observe, and check the frozen interface causally',
-                'evidence': evidence,
+                'evidence': str(evidence)[:1000],
                 'recommended_change': (
                     'Preserve all passing scenarios and patch only the failing verifier-owned '
                     'driver, timing, oracle, or assertion code identified by this evidence'
@@ -425,26 +516,27 @@ def verification_repair_node(state):
             'findings': findings,
             'previous_verifier_output': previous_result,
             'already_addressed_findings': [],
-            'runtime_evidence': {
-                'functional_coverage': functional_coverage,
-                'first_failure_excerpt': failure_excerpt,
-            },
+            'runtime_evidence': runtime_evidence,
             'instruction': (
                 'Patch the existing Verifier artifacts locally. Preserve all unaffected '
                 'source bytes, valid checks, covered scenarios, coverage definitions, and '
-                'sampling bindings. For coverage findings, add only real legal DUT traffic '
-                'and checked observations for the exact missing obligations; never fabricate '
-                'a hit. For a failing checked stimulus, ensure its inputs are actually driven '
+                'sampling bindings. Edit only the cited Verifier-owned source or metadata. '
+                'Independently check each diagnosis against the frozen contract and measured evidence. '
+                'Correct predicates and sampling at their diagnosed targets. Add legal DUT traffic '
+                'for a supported stimulus finding and never fabricate a hit. Other measured gaps '
+                'are context. For a failing checked stimulus, ensure its inputs are actually driven '
                 'and its handshake/completion is awaited before recording expected versus '
                 'observed data. Address all findings together and rerun the full TB.'
             ),
         }
-        if is_coverage_failure and isinstance(functional_coverage, dict):
+        if coverage_correction or has_measured_coverage_gap(state):
             history = rebuild_stimulus_history(WORKSPACE_ROOT / 'verification')
             context['coverage_closure_review'] = {
                 'missing_bins': list(functional_coverage.get('missing_bins', [])),
                 'covered_bins': list(functional_coverage.get('covered_bins', [])),
                 'bin_hits': dict(functional_coverage.get('bin_hits', {})),
+                'solver_reachability': list(functional_coverage.get('solver_reachability', [])),
+                'operation_sampling': list(functional_coverage.get('operation_sampling', [])),
                 'missing_bin_definitions': _missing_bin_definitions(
                     context, state, list(functional_coverage.get('missing_bins', []))
                 ),
@@ -452,7 +544,12 @@ def verification_repair_node(state):
                     history,
                     history_path=WORKSPACE_ROOT / 'verification' / HISTORY_FILE,
                 ),
-                'instruction': 'Runtime evidence only; make local real-stimulus patches for the deterministic findings.',
+                'instruction': 'Use measured coverage as context for the specific repair findings.',
+            }
+            runtime_evidence['coverage'] = context['coverage_closure_review']
+        elif isinstance(functional_coverage, dict):
+            runtime_evidence['functional_coverage'] = {
+                key: value for key, value in functional_coverage.items() if key != 'failure_records'
             }
         return {
             'verification_context': context,
@@ -463,6 +560,7 @@ def verification_repair_node(state):
             'verifier_review_result': None,
             'verifier_review_hashes': {},
             'needs_regression': True,
+            'debugger_verifier_findings': [],
             'history': [{
                 'stage': 'verification_repair',
                 'status': correction_status,
@@ -589,6 +687,7 @@ def _missing_bin_definitions(context, state, missing_bins):
         return []
     verifier_result = state.get('verifier_result') or {}
     operation_coverage = verifier_result.get('operation_coverage', [])
+    missing = set(map(str, missing_bins))
     try:
         plan = merge_coverage_plans(
             build_interface_coverage_plan(interface),
@@ -600,7 +699,17 @@ def _missing_bin_definitions(context, state, missing_bins):
         )
     except (KeyError, TypeError, ValueError):
         return []
-    missing = set(map(str, missing_bins))
+    if any(bin_id.startswith('extension.') for bin_id in missing):
+        try:
+            extension_manifest = build_feature_extension_manifest(
+                architecture.get('architecture_contract', {}),
+                verifier_result.get('feature_extensions', []),
+                source_files=[*verifier_result.get('reference_files', []), *verifier_result.get('test_files', [])],
+                interface=interface,
+            )
+            plan = merge_coverage_plans(plan, build_extension_coverage_plan(extension_manifest))
+        except (KeyError, TypeError, ValueError):
+            pass  # The source view still contains the authored classifier.
     definitions = []
     for obligation in plan.get('obligations', []):
         obligation_id = str(obligation.get('id', ''))
@@ -648,6 +757,8 @@ def final_report_node(state):
              f"Vivado: {vivado_status}",
              f"RTL repair iterations: {state.get('repair_iteration',0)}",
              f"Verifier revisions: {state.get('verifier_revision',0)}",
+             f"Stimulus closure: {(state.get('stimulus_closure') or {}).get('status', 'NOT_NEEDED')} "
+             f"({(state.get('stimulus_closure') or {}).get('attempts', 0)} / {state.get('max_stimulus_repair_iterations', 5)} attempts)",
              f"Coverage/assertion review: {state.get('verifier_review_status','NOT_RUN')} (not simulation PASS)",
              f"PPA iterations: {state.get('ppa_iteration',0)}", '',
              f"Selected RTL: {report['selected_rtl']}", '', '## Errors']

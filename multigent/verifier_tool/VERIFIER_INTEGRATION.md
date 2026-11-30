@@ -1,5 +1,10 @@
 # Verifier-side: what to require, and what `verifier_tool` provides
 
+Start from the frozen contract and its resolved capabilities. Author the
+required reference, tests, and coverage intent, reusing the compiled behavior
+where it applies. This page describes which sources the agent owns, which
+checks gate them, and what the simulator must provide at runtime.
+
 This document is about the part of `verifier_tool` a testbench/reference
 generator (currently `multigent/agents/verifier.py`) works with. It says what a
 generator must be required to do for the tool's checks to pass, what the tool
@@ -100,13 +105,13 @@ Each item is enforced (or consumed) by a `verifier_tool` function named beside i
 |---|---|---|
 | Prompt-side catalogs | `render_signal_role_catalog`, `render_interface_semantic_catalog`, `derive_interface_coverage_seed`, `build_interface_coverage_plan`, `render_operation_coverage_catalog`, `render_operation_assertion_catalog`, `render_operation_sampling_catalog` (Verifier-only), `render_extension_authoring_guide`, `render_requested_extension_worklist` | [`pool/role_pool/README.md`](pool/role_pool/README.md), [`operation/coverage/README.md`](operation/coverage/README.md), [`extensions/README.md`](extensions/README.md) |
 | Capability report | `build_architect_operation_metadata`, `automatic_campaign_support` (per operation `supported`, `reasons`, `arithmetic_reasons`, `protocol_lifecycle_supported`; top level `supported`, `any_operation_supported`; an operation that could not be compiled also appears per operation with `compile_blocked`, `category`, `owner`, `reason_code`, and in a top-level `blocked_operations`) | [`orchestration/README.md`](orchestration/README.md) |
-| Code-owned TB block | `render_contract_generated_block`, `install_contract_generated_block`, `validate_contract_generated_block`, `install_pipeline_generated_annotations`, `extract_stimulus_coverage_intents`, `validate_verifier_authored_structure` | [`orchestration/README.md`](orchestration/README.md), [`orchestration/OLD_stimulus_overview.md`](orchestration/OLD_stimulus_overview.md) (historical layout) |
+| Code-owned TB block | `render_contract_generated_block`, `install_contract_generated_block`, `validate_contract_generated_block`, `install_pipeline_generated_annotations`, `extract_stimulus_coverage_intents`, `validate_verifier_authored_structure` | [`orchestration/README.md`](orchestration/README.md) |
 | Coverage plans and validation | `build_interface_coverage_plan`, `synthesize_code_owned_operation_coverage`, `operation_plan_for_tests`, `merge_coverage_plans`, `effective_operation_coverage`, `validate_operation_coverage`, `validate_frozen_operation_scope`, `canonical_operation_obligation_id`, `canonicalize_operation_obligation_claim`, `code_owned_obligations_for_supported_operations`, `extract_operation_sampling_bindings`, `normalize_operation_sampling_bindings` | [`protocol/coverage/README.md`](protocol/coverage/README.md), [`operation/coverage/README.md`](operation/coverage/README.md) |
 | Golden model and stimulus | `evaluate_canonical_operation`, `generate_canonical_stimulus_suite`, `generate_canonical_stimulus_for_bin`, the protocol/lifecycle drivers | [`operation/stimulus/README.md`](operation/stimulus/README.md), [`protocol/stimulus/README.md`](protocol/stimulus/README.md), [`lifecycle/stimulus/README.md`](lifecycle/stimulus/README.md) |
 | Deterministic review | `review_verifier_artifacts(context, candidate)` → `{"status": "APPROVED" \| "VERIFIER_REPAIR_REQUIRED", "summary", "findings": [{category, requirement, evidence, recommended_change}]}`; no model call | [`tb_validation/README.md`](tb_validation/README.md) |
 | Local repair primitives | `apply_operation_coverage_metadata_edits`, `finding_scope`, `findings_from_coverage`, `findings_from_validation_error`, `synchronize_test_coverage_metadata`, `coverage_obligation_mapping_diff` | [`tb_validation/README.md`](tb_validation/README.md) |
 | Extension support | `validate_verifier_extension_bundles`, `build_feature_extension_manifest`, `with_verifier_extension_bundle_schema` | [`extensions/README.md`](extensions/README.md) |
-| Runtime evidence | `get_coverage_tracker` / the generated block's monitor, `record_stimulus`, `sample_operation`, `rebuild_stimulus_history` | [`orchestration/README.md`](orchestration/README.md) |
+| Runtime evidence | `get_coverage_tracker` for the active monitor, `record_stimulus` for checked jobs, `sample_operation` to link recorded canonical evidence, `rebuild_stimulus_history` for the resulting ledger | [`orchestration/README.md`](orchestration/README.md) |
 
 ## Operations that could not be compiled
 
@@ -177,8 +182,7 @@ optional `NPU_STIMULUS_LEDGER_REPORT`. Without the first two the test raises
 sets them today. A failing report additionally carries `unmet_by_blocker` when an
 unhit required bin belongs to a blocked operation's restored obligation. The shape of
 the resulting files is described in
-[`orchestration/README.md`](orchestration/README.md) and the 4x4x4 benchmark
-README shows a standalone example.
+[`orchestration/README.md`](orchestration/README.md).
 
 ## How the current code calls the tool
 

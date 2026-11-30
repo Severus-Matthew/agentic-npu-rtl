@@ -9,6 +9,8 @@ campaign. Only genuinely unknown operation semantics remain Verifier-authored.
 from __future__ import annotations
 
 import ast
+import io
+import tokenize
 import copy
 from difflib import get_close_matches
 import re
@@ -42,7 +44,39 @@ AUDIT_BEGIN_MARKER = "# === BEGIN PIPELINE-GENERATED VERIFIER ANNOTATIONS ==="
 AUDIT_END_MARKER = "# === END PIPELINE-GENERATED VERIFIER ANNOTATIONS ==="
 STIMULUS_SECTION = "# === STIMULUS AND COVERAGE INTENT ==="
 OPERATION_ASSERTION_SECTION = "# === LLM-GENERATED OPERATION ASSERTIONS ==="
+
+
+def canonicalize_assertion_comment_aliases(source: str, known_domains: Mapping[str, str]) -> str:
+    """Normalize a clerical comment alias only for a known frozen feature ID.
+
+    No assertion/expected value/traffic is inserted or changed. Unknown IDs and
+    string literals remain untouched and still fail the ordinary validator.
+    """
+    try:
+        original = ast.parse(source)
+        tokens = list(tokenize.generate_tokens(io.StringIO(source).readline))
+    except (SyntaxError, tokenize.TokenError):
+        return source
+    lines = source.splitlines(keepends=True)
+    for token in tokens:
+        if token.type != tokenize.COMMENT:
+            continue
+        match = re.fullmatch(r"# FEATURE ASSERTION \[([^\]]+)\]", token.string)
+        if not match or match.group(1) not in known_domains:
+            continue
+        row, column = token.start
+        if lines[row - 1][:column].strip():
+            continue
+        identity = match.group(1)
+        prefix = ("LLM-GENERATED OPERATION" if known_domains[identity] == "operation" else "PROTOCOL")
+        lines[row - 1] = (lines[row - 1][:column] + f"# {prefix} ASSERTION [{identity}]"
+                          + lines[row - 1][token.end[1]:])
+    normalized = "".join(lines)
+    if ast.dump(original, include_attributes=False) != ast.dump(ast.parse(normalized), include_attributes=False):
+        raise ValueError("Comment normalization unexpectedly changed executable Python")
+    return normalized
 _RESERVED_NAMES = {
+    "CONTRACT_EXECUTION_ROLES",
     "CONTRACT_SIGNAL_NAMES",
     "CONTRACT_PROTOCOL_ASSERTION_FEATURES",
     "CONTRACT_PROTOCOL_ASSERTION_PLAN",
@@ -588,6 +622,11 @@ def _protocol_clock_domains(
             if signal in plan["valid_reset_features"]
         }
         plan["valid_signals"] = tuple(sorted(plan["valid_reset_features"]))
+        if "reset_edge_valid_signals" in plan:
+            plan["reset_edge_valid_signals"] = tuple(
+                signal for signal in plan["reset_edge_valid_signals"]
+                if primary and signal in plan["valid_reset_features"]
+            )
         result[clock_name] = {
             "assertion_plan": plan,
             "obligation_ids": selected_obligations,
@@ -610,6 +649,17 @@ def render_contract_generated_block(
     clock = str(monitor.get("clock", ""))
     reset = str(monitor.get("reset", ""))
     assertion_plan, feature_ids = protocol_assertion_metadata(interface_plan)
+    reset_spec = (architecture_contract or {}).get("reset")
+    if (isinstance(reset_spec, Mapping) and reset and clock and reset_spec.get("signal") == reset
+            and (reset_spec.get("sampling") == f"synchronous_to_{clock}"
+                 or reset_spec.get("assertion") == "synchronous")):
+        output_signals = {
+            signal.get("name") for signal in interface_plan.get("interface_contract", {}).get("signals", ())
+            if isinstance(signal, Mapping) and signal.get("direction") == "output"
+        }
+        assertion_plan["reset_edge_valid_signals"] = tuple(
+            signal for signal in assertion_plan["valid_signals"] if signal in output_signals
+        )
     protocol_clock_domains = _protocol_clock_domains(
         interface_plan, assertion_plan, primary_clock=clock
     )
@@ -637,6 +687,7 @@ def render_contract_generated_block(
         "    observe_contract_reset_snapshot,",
         "    sample_contract_snapshot,",
         "    normalize_verification_value as _contract_normalize_verification_value,",
+        "    operation_outputs_match as _contract_operation_outputs_match,",
         "    record_stimulus as _contract_runtime_record_stimulus,",
         "    sample_operation as _contract_runtime_sample_operation,",
         "    sample_extension_coverage as _contract_record_extension_coverage,",
@@ -659,6 +710,7 @@ def render_contract_generated_block(
         "from cocotb.triggers import Edge, ReadOnly, Timer",
         "",
         f"CONTRACT_SIGNAL_NAMES = {_literal(signal_names)}",
+        f"CONTRACT_EXECUTION_ROLES = {_literal(dict(interface_plan.get('execution_roles', {})))}",
         f"CONTRACT_PROTOCOL_ASSERTION_FEATURES = {_literal(feature_ids)}",
         f"CONTRACT_OPERATION_ASSERTION_FEATURES = {_literal(operation_features)}",
         f"CONTRACT_LIFECYCLE_ASSERTION_FEATURES = {_literal(lifecycle_feature_ids)}",
@@ -739,8 +791,10 @@ def render_contract_generated_block(
     lines += render_lifecycle_assertion_lines(lifecycle_assertion_plan)
     lines += [
         "",
-        "def _check_contract_assertions(snapshot, clock_name=None):",
-        "    completed_stalls = _check_contract_protocol_assertions(snapshot, clock_name)",
+        "def _check_contract_assertions(snapshot, clock_name=None, *, reset_active_edge=False):",
+        "    completed_stalls = _check_contract_protocol_assertions(",
+        "        snapshot, clock_name, reset_active_edge=reset_active_edge,",
+        "    )",
         "    domain = CONTRACT_PROTOCOL_CLOCK_DOMAINS.get(clock_name)",
         "    if domain is None or domain['sample_shared_domains']:",
         "        _check_contract_lifecycle_assertions(snapshot)",
@@ -756,6 +810,7 @@ def render_contract_generated_block(
         reset=reset,
         assertion_callback="_check_contract_assertions",
         clock_domains=protocol_clock_domains,
+        reset_edge_valid_signals=assertion_plan.get("reset_edge_valid_signals", ()),
     )
     if include_automatic_campaign:
         lines += [
@@ -1100,6 +1155,41 @@ def _scheduled_task_active_interval(
     return assignment.lineno, end_line
 
 
+def collect_execution_preflight(sources: Sequence[str], interface_contract: Mapping[str, Any] | None = None) -> list[str]:
+    """Collect independent execution/ABI faults even when bundle metadata fails.
+
+    This is supplemental repair feedback, never an alternative approval path.
+    Full source/contract, coverage and semantic qualification remain mandatory.
+    """
+    from .transfer_bindings import invalid_transfer_bindings
+    from .python_preflight import invalid_reflection_calls
+
+    trees = []
+    errors = []
+    for index, source in enumerate(sources):
+        try:
+            trees.append((index, ast.parse(strip_contract_generated_block(source))))
+        except (SyntaxError, ValueError) as error:
+            errors.append(f'test source {index}: execution preflight could not parse source: {error}')
+    names = {str(s['name']) for s in (interface_contract or {}).get('signals', []) if isinstance(s, Mapping) and s.get('name')} if interface_contract is not None else None
+    for index, tree in trees:
+        errors.extend(invalid_reflection_calls(tree, index))
+        errors.extend(_unstarted_cocotb_combinator_coroutines(tree, index))
+        errors.extend(_preawaited_protocol_evidence_stimulus(tree, index))
+        errors.extend(_invalid_cocotb_time_units(tree, index))
+        errors.extend(invalid_transfer_bindings(tree, index, interface_contract))
+        # These scheduling faults are independent of bundle parameter metadata.
+        # Surface them in the same repair request, not one paid call later.
+        errors.extend(_unsettled_post_rising_output_reads(tree,index,interface_contract))
+        from .phase_safety import readonly_write_errors
+        errors.extend('Cocotb phase safety: '+error for error in readonly_write_errors(tree))
+        errors.extend(_invalid_protocol_evidence_record_accesses(
+            tree, index, names,
+        ))
+    from multigent.verifier_tool.static_review import partition_static_findings
+    return partition_static_findings(list(dict.fromkeys(errors)))
+
+
 def validate_verifier_authored_structure(
     sources: list[str],
     required_obligations: set[str],
@@ -1109,6 +1199,7 @@ def validate_verifier_authored_structure(
     randomized_transactions_minimum: int = 0,
     code_owned_obligations: set[str] | frozenset[str] = frozenset(),
     support_sources: Sequence[str] = (),
+    review_notes: list[str] | None = None,
 ) -> None:
     """Require auditable sections and complete declared stimulus intent coverage."""
 
@@ -1146,7 +1237,6 @@ def validate_verifier_authored_structure(
     stimulus_kinds: set[str] = set()
     statically_proven_randomized_records = 0
     unprovable_randomized_records: list[str] = []
-    support_trace_parameter_hints: dict[str, dict[int, str]] = {}
     record_shapes: dict[
         str, tuple[dict[str, str | None] | None, dict[str, str | None] | None, dict[str, str | None] | None]
     ] = {}
@@ -1231,23 +1321,15 @@ def validate_verifier_authored_structure(
             continue
         if STIMULUS_SECTION not in verifier_source:
             errors.append(f"Test source is missing {STIMULUS_SECTION}")
-        if OPERATION_ASSERTION_SECTION not in verifier_source:
+        operation_section_required = (architecture_contract is None or bool(architecture_contract.get("operations"))
+                                      or any(r.get("domain") == "operation" for r in architecture_contract.get("verification_extensions", [])))
+        if operation_section_required and OPERATION_ASSERTION_SECTION not in verifier_source:
             errors.append(f"Test source is missing {OPERATION_ASSERTION_SECTION}")
         try:
             tree = ast.parse(verifier_source)
         except SyntaxError as exc:
             errors.append(f"test source {source_index} has syntax error: {exc.msg}")
             continue
-        for function_name, parameter_hints in (
-            _called_protocol_trace_parameter_hints(tree).items()
-        ):
-            merged = support_trace_parameter_hints.setdefault(function_name, {})
-            for index, trace_name in parameter_hints.items():
-                existing = merged.get(index)
-                if existing is None or existing == trace_name:
-                    merged[index] = trace_name
-                else:
-                    merged.pop(index, None)
         shell_escaped_keys = _shell_escaped_subscript_keys(tree)
         if shell_escaped_keys:
             errors.append(
@@ -1562,9 +1644,13 @@ def validate_verifier_authored_structure(
         )
         errors.extend(_unadvanced_checked_stimulus_records(tree, source_index, verifier_source))
         errors.extend(_preawaited_protocol_evidence_stimulus(tree, source_index))
-        errors.extend(
-            _dut_writes_after_protocol_evidence_capture(tree, source_index)
-        )
+        errors.extend(_unstarted_cocotb_combinator_coroutines(tree, source_index))
+        from .transfer_bindings import invalid_transfer_bindings
+        from .python_preflight import invalid_reflection_calls
+        errors.extend(invalid_reflection_calls(tree, source_index))
+        errors.extend(invalid_transfer_bindings(tree, source_index, interface_contract))
+        # Trusted evidence captures leave ReadOnly before returning. Do not
+        # require a redundant caller-side boundary after those APIs.
         errors.extend(
             _invalid_protocol_evidence_record_accesses(
                 tree,
@@ -2085,7 +2171,6 @@ def validate_verifier_authored_structure(
                 tree,
                 source_index,
                 captured_signal_names,
-                support_trace_parameter_hints,
             )
         )
 
@@ -2141,6 +2226,8 @@ def validate_verifier_authored_structure(
                 "the exact taxonomy-missing contract feature set; "
                 f"missing={missing_llm_features}, unknown={unknown_llm_features}"
             )
+    from multigent.verifier_tool.static_review import partition_static_findings
+    errors = partition_static_findings(errors, review_notes)
     if errors:
         # AST walks can reach the same malformed construct through overlapping
         # conservative analyses.  One precise finding is more useful to the
@@ -2255,6 +2342,51 @@ def _missing_claimed_channel_drives(
         return []
 
     asserted: set[str] = set()
+    # Exact reusable source/sink calls drive the same control port as a manual
+    # assignment. Do not demand duplicate hand-written drives merely because
+    # the channel is a literal role-bound mapping instead of an accessor call.
+    trusted_drivers = {}
+    for statement in getattr(tree, "body", []):
+        if isinstance(statement, ast.ImportFrom) and statement.module in {
+            "multigent.verifier_tool", "multigent.verifier_tool.protocol.stimulus.cocotb",
+            "multigent.verifier_tool.protocol.components.ready_valid.driver",
+        }:
+            for imported in statement.names:
+                if imported.name in {"drive_protocol_transfers", "collect_protocol_transfers"}:
+                    trusted_drivers[imported.asname or imported.name] = imported.name
+    definitions: dict[str, list[ast.AST]] = {}
+    shadowed = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            shadowed.add(node.name)
+        elif isinstance(node, ast.arg):
+            shadowed.add(node.arg)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if isinstance(target, ast.Name):
+                    definitions.setdefault(target.id, []).append(node.value)
+                    shadowed.add(target.id)
+    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
+    directions = {str(s.get("name")): s.get("direction") for s in signals}
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in trusted_drivers and node.func.id not in shadowed
+                and _async_call_is_consumed(node,parents)):
+            continue
+        binding = next((k.value for k in node.keywords if k.arg == "channel"),
+                       node.args[2] if len(node.args) > 2 else None)
+        try:
+            from .transfer_bindings import literal_channel_binding
+            channel = literal_channel_binding(tree, binding, interface_contract)
+        except (ValueError, TypeError, SyntaxError):
+            continue
+        source = trusted_drivers[node.func.id] == "drive_protocol_transfers"
+        role, direction = ("valid", "input") if source else ("ready", "output")
+        if (isinstance(channel, dict) and channel.get("direction") == direction
+                and isinstance(channel.get("fields"), dict)
+                and directions.get(channel.get(role)) == "input"):
+            asserted.add(channel[role])
     helper_drives: dict[str, set[int]] = {}
     helper_parameters: dict[str, list[ast.arg]] = {}
     helper_functions: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
@@ -2484,9 +2616,11 @@ def _unadvanced_checked_stimulus_records(
                         f"Stimulus {label(call)!r} records a new checked stimulus at "
                         f"source={source_index}, line={call.lineno} with no await since "
                         f"stimulus {label(prior)!r} at line={prior.lineno}; "
-                        "this reuses the prior DUT observation. Add real DUT-driven "
-                        "traffic and await its observation before recording this "
-                        "later label; do not reuse the earlier expected/observed values."
+                        "this has no statically proven distinct DUT observation. "
+                        "Buffered batch-to-ledger provenance is not supported by this "
+                        "local gate: record each checked result inside the loop after "
+                        "its real awaited traffic, using one stable literal label if "
+                        "needed. Do not reuse the earlier expected/observed values."
                         + target_detail
                     )
                 previous = {call}
@@ -2537,20 +2671,59 @@ def _unadvanced_checked_stimulus_records(
     return errors
 
 
+def _unstarted_cocotb_combinator_coroutines(tree: ast.AST, source_index: int) -> list[str]:
+    """Reject provable raw coroutine arguments to Cocotb First/Combine.
+
+    Unlike asyncio.gather these combinators require Tasks or Triggers. Unknown
+    dynamic arguments are not classified here; actual execution is still needed.
+    """
+    from multigent.verifier_tool.extensions.assertion_evidence import Flow
+
+    from .source_origin import ImportedAPIs
+    origins = ImportedAPIs(tree)
+    definitions = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            definitions.setdefault(node.name, []).append(node)
+    parents = {c: p for p in ast.walk(tree) for c in ast.iter_child_nodes(p)}
+    errors = []
+    for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+        origin = origins.resolve(call.func, call)
+        if origin not in {"cocotb.triggers.First", "cocotb.triggers.Combine"}:
+            continue
+        name = origin.rsplit('.', 1)[-1]
+        owner = parents.get(call)
+        while owner is not None and not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            owner = parents.get(owner)
+        flow = Flow(owner, call.lineno) if owner is not None else None
+        for argument in call.args:
+            value = flow.resolve(argument) if flow is not None else argument
+            if (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+                    and len(definitions.get(value.func.id, [])) == 1
+                    and isinstance(definitions[value.func.id][0], ast.AsyncFunctionDef)
+                    and not definitions[value.func.id][0].decorator_list
+                    and not (owner is not None and value.func.id in {p.arg for p in ast.walk(owner.args) if isinstance(p, ast.arg)})):
+                errors.append(f"Cocotb {name} received unstarted coroutine {value.func.id!r}; source={source_index}, line={call.lineno}. "
+                              "Schedule each coroutine with cocotb.start_soon(...) and pass its Task, or pass a Trigger; await the outer combinator.")
+    return errors
+
+
 def _preawaited_protocol_evidence_stimulus(
     tree: ast.AST, source_index: int
 ) -> list[str]:
     """Reject consuming a stimulus before the concurrent observer starts."""
 
     errors: list[str] = []
+    from .source_origin import ImportedAPIs, capture_api
+    origins = ImportedAPIs(tree)
     for call in ast.walk(tree):
-        if not (
-            isinstance(call, ast.Call)
-            and isinstance(call.func, ast.Name)
-            and call.func.id == "capture_protocol_event_trace"
-        ):
+        if not isinstance(call, ast.Call):
             continue
-        stimulus = call.args[3] if len(call.args) >= 4 else next(
+        capture = capture_api(origins.resolve(call.func, call))
+        if capture is None:
+            continue
+        slot = 2 if capture == "capture_protocol_event_traces" else 3
+        stimulus = call.args[slot] if len(call.args) > slot else next(
             (
                 keyword.value
                 for keyword in call.keywords
@@ -2558,154 +2731,18 @@ def _preawaited_protocol_evidence_stimulus(
             ),
             None,
         )
-        if isinstance(stimulus, ast.Await):
+        values = [stimulus]
+        for value in values:
+            if isinstance(value, ast.IfExp):
+                values.extend((value.body, value.orelse))
+        if any(isinstance(value, ast.Await) for value in values):
             errors.append(
-                "capture_protocol_event_trace must receive the unawaited stimulus "
+                f"{capture} must receive the unawaited stimulus "
                 "coroutine so its observer starts before DUT traffic; "
                 f"source={source_index}, line={call.lineno}. Remove await from the "
-                "stimulus argument; await only capture_protocol_event_trace itself"
+                "stimulus argument; await only the outer capture itself"
             )
     return errors
-
-
-def _dut_writes_after_protocol_evidence_capture(
-    tree: ast.AST, source_index: int
-) -> list[str]:
-    """Reject DUT writes before leaving capture's final ReadOnly phase.
-
-    ``capture_protocol_event_trace`` deliberately finishes its observer after a
-    ReadOnly sample.  Cocotb resumes the caller in that same simulator phase, so
-    a direct ``dut.<signal>.value = ...`` before another await is illegal.
-    """
-
-    errors: list[str] = []
-
-    def statement_roots(statement: ast.stmt) -> list[ast.AST]:
-        if isinstance(statement, (ast.If, ast.While)):
-            return [statement.test]
-        if isinstance(statement, (ast.For, ast.AsyncFor)):
-            return [statement.iter]
-        if isinstance(statement, (ast.With, ast.AsyncWith)):
-            return [item.context_expr for item in statement.items]
-        if isinstance(
-            statement,
-            (ast.Try, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef),
-        ):
-            return []
-        return [statement]
-
-    def is_capture_await(node: ast.AST) -> bool:
-        return bool(
-            isinstance(node, ast.Await)
-            and isinstance(node.value, ast.Call)
-            and isinstance(node.value.func, ast.Name)
-            and node.value.func.id == "capture_protocol_event_trace"
-        )
-
-    def awaited_call_name(node: ast.AST) -> str:
-        if not isinstance(node, ast.Await) or not isinstance(node.value, ast.Call):
-            return ""
-        function = node.value.func
-        if isinstance(function, ast.Name):
-            return function.id
-        if isinstance(function, ast.Attribute):
-            return function.attr
-        return ""
-
-    def dut_write_signals(statement: ast.stmt) -> set[str]:
-        names: set[str] = set()
-        for assignment in (
-            [statement]
-            if isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign))
-            else []
-        ):
-            targets = (
-                assignment.targets
-                if isinstance(assignment, ast.Assign)
-                else [assignment.target]
-            )
-            for target in targets:
-                if not (
-                    isinstance(target, ast.Attribute)
-                    and target.attr == "value"
-                    and isinstance(target.value, ast.Attribute)
-                    and isinstance(target.value.value, ast.Name)
-                    and target.value.value.id == "dut"
-                ):
-                    continue
-                names.add(target.value.attr)
-        return names
-
-    def scan(statements: Sequence[ast.stmt], read_only_after_capture: bool = False) -> None:
-        read_only = read_only_after_capture
-        for statement in statements:
-            roots = statement_roots(statement)
-            capture_awaits = [
-                node
-                for root in roots
-                for node in ast.walk(root)
-                if is_capture_await(node)
-            ]
-            awaits = [
-                node
-                for root in roots
-                for node in ast.walk(root)
-                if isinstance(node, ast.Await)
-            ]
-            if read_only:
-                writes = dut_write_signals(statement)
-                if writes:
-                    errors.append(
-                        "DUT input is written immediately after awaited "
-                        "capture_protocol_event_trace returns in Cocotb's ReadOnly "
-                        f"phase; source={source_index}, line={statement.lineno}, "
-                        f"signals={sorted(writes)}. Await a writable scheduling "
-                        "boundary such as FallingEdge(clock) or Timer(...) before "
-                        "the next DUT assignment"
-                    )
-                    read_only = False
-                elif capture_awaits:
-                    errors.append(
-                        "A new capture_protocol_event_trace stimulus is started "
-                        "immediately after a previous capture returned in Cocotb's "
-                        f"ReadOnly phase; source={source_index}, "
-                        f"line={capture_awaits[0].lineno}. Await a writable scheduling "
-                        "boundary such as FallingEdge(clock) or Timer(...) before "
-                        "starting the next capture, because its stimulus coroutine "
-                        "may write DUT inputs before its first await"
-                    )
-                elif awaits and not all(
-                    awaited_call_name(node)
-                    in {"ClockCycles", "Edge", "FallingEdge", "ReadWrite", "RisingEdge", "Timer"}
-                    for node in awaits
-                ):
-                    errors.append(
-                        "A coroutine is awaited immediately after "
-                        "capture_protocol_event_trace returned in Cocotb's ReadOnly "
-                        f"phase; source={source_index}, line={statement.lineno}, "
-                        f"calls={sorted(filter(None, (awaited_call_name(node) for node in awaits)))}. "
-                        "The coroutine may write DUT inputs before its first await. "
-                        "Await a writable scheduling boundary such as FallingEdge(clock) "
-                        "or Timer(...) before calling another driver or helper"
-                    )
-                    read_only = False
-                elif awaits:
-                    read_only = False
-            if capture_awaits:
-                read_only = True
-            for field in ("body", "orelse", "finalbody"):
-                nested = getattr(statement, field, None)
-                if isinstance(nested, list):
-                    scan(nested, read_only)
-            handlers = getattr(statement, "handlers", None)
-            if isinstance(handlers, list):
-                for handler in handlers:
-                    scan(handler.body, read_only)
-
-    for definition in ast.walk(tree):
-        if isinstance(definition, ast.AsyncFunctionDef):
-            scan(definition.body)
-    return sorted(set(errors))
 
 
 def _async_call_is_consumed(
@@ -2713,40 +2750,284 @@ def _async_call_is_consumed(
 ) -> bool:
     """Return true when an async helper is awaited directly or by evidence capture.
 
-    ``capture_protocol_event_trace`` deliberately accepts an unawaited stimulus
-    coroutine so it can start its observer before awaiting the stimulus.  Treating
-    that fourth argument as a dropped coroutine contradicts the capture API and
-    makes deterministic repair oscillate between "add await" and "remove await".
-    This helper recognizes only that exact, awaited delegation boundary; arbitrary
-    unawaited coroutine arguments remain invalid.
+    Imported capture APIs own their unstarted stimulus coroutine. Resolve the
+    exact API/argument position, not a name-shaped arbitrary wrapper.
     """
 
     parent = parents.get(call)
     if isinstance(parent, ast.Await):
         return True
 
-    capture_call: ast.Call | None = None
+    if (isinstance(parent,ast.Call) and isinstance(parent.func,ast.Attribute)
+            and isinstance(parent.func.value,ast.Name) and parent.func.value.id=='cocotb'
+            and parent.func.attr=='start_soon' and parent.args==[call] and not parent.keywords):
+        module=next((node for node in parents.values() if isinstance(node,ast.Module)),None)
+        if module is None or not any(isinstance(n,ast.Import) and any(a.name=='cocotb' and not a.asname for a in n.names) for n in module.body):
+            return False
+        if any(isinstance(n,ast.Name) and isinstance(n.ctx,ast.Store) and n.id=='cocotb'
+               or isinstance(n,ast.arg) and n.arg=='cocotb'
+               or isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef,ast.ClassDef)) and n.name=='cocotb'
+               for n in ast.walk(module)):
+            return False
+        if isinstance(parents.get(parent),ast.Await):
+            return True
+        function=parents.get(parent)
+        while function is not None and not isinstance(function,(ast.FunctionDef,ast.AsyncFunctionDef)):
+            function=parents.get(function)
+        if function is None:
+            return False
+        from multigent.verifier_tool.extensions.assertion_evidence import Flow
+        return any(isinstance(n,ast.Await) and Flow(function,n.lineno).result(n.value,parent)
+                   for n in ast.walk(function))
+
+    from .source_origin import statement_suite
+
+    # A conditional expression returns the selected branch value unchanged.
+    # Its predicate consumes truthiness and cannot forward a coroutine.
+    value = call
+    while isinstance(parent, ast.IfExp) and value in (parent.body, parent.orelse):
+        value = parent
+        parent = parents.get(value)
+    if isinstance(parent, ast.Await):
+        return True
+
+    module = next((node for node in parents.values() if isinstance(node, ast.Module)), None)
+    captures = _trusted_capture_aliases(module) if module is not None else {}
+
+    def captured(capture_call, matches_stimulus):
+        if not (isinstance(capture_call, ast.Call)
+                and isinstance(capture_call.func, ast.Name)
+                and capture_call.func.id in captures
+                and isinstance(parents.get(capture_call), ast.Await)):
+            return False
+        slot = 2 if captures[capture_call.func.id] == "capture_protocol_event_traces" else 3
+        positional = capture_call.args[slot] if len(capture_call.args) > slot else None
+        keyword = [item.value for item in capture_call.keywords if item.arg == "stimulus"]
+        if positional is not None:
+            return not keyword and matches_stimulus(positional)
+        return len(keyword) == 1 and matches_stimulus(keyword[0])
+
     if isinstance(parent, ast.Call):
-        capture_call = parent
-        positional_stimulus = (
-            capture_call.args[3] if len(capture_call.args) >= 4 else None
-        )
-        if positional_stimulus is not call:
-            return False
-    elif isinstance(parent, ast.keyword) and parent.arg == "stimulus":
-        candidate = parents.get(parent)
-        if isinstance(candidate, ast.Call):
-            capture_call = candidate
-        else:
-            return False
+        return captured(parent, lambda stimulus: stimulus is value)
+    if isinstance(parent, ast.keyword) and parent.arg == "stimulus":
+        return captured(parents.get(parent), lambda stimulus: stimulus is value)
+    if isinstance(parent, ast.Assign) and len(parent.targets) == 1:
+        target = parent.targets[0]
+    elif isinstance(parent, ast.AnnAssign):
+        target = parent.target
     else:
         return False
+    if not isinstance(target, ast.Name) or parent.value is not value:
+        return False
+    siblings = statement_suite(parent, parents)
+    subsequent = siblings[siblings.index(parent) + 1:] if siblings else ()
+    following = subsequent[0] if subsequent else None
+    if not isinstance(following, (ast.Assign, ast.AnnAssign, ast.Expr, ast.Return)):
+        return False
+    awaiting = following.value
+    if not isinstance(awaiting, ast.Await):
+        return False
 
-    return bool(
-        isinstance(capture_call.func, ast.Name)
-        and capture_call.func.id == "capture_protocol_event_trace"
-        and isinstance(parents.get(capture_call), ast.Await)
-    )
+    def bound_value(value):
+        return isinstance(value, ast.Name) and value.id == target.id
+
+    return bound_value(awaiting.value) or captured(awaiting.value, bound_value)
+
+
+def _trusted_capture_aliases(tree: ast.AST) -> dict[str, str]:
+    """Resolve exact, unshadowed public capture imports without executing code."""
+    exports = {
+        "multigent.verifier_tool": {"capture_public_port_trace", "capture_protocol_event_trace", "capture_protocol_event_traces"},
+        "multigent.verifier_tool.protocol.evidence": {"capture_protocol_event_trace", "capture_protocol_event_traces"},
+        "multigent.verifier_tool.orchestration.evidence": {"capture_public_port_trace"},
+    }
+    aliases = {item.asname or item.name: item.name
+               for statement in getattr(tree, "body", []) if isinstance(statement, ast.ImportFrom)
+               for item in statement.names if item.name in exports.get(statement.module, set())}
+    shadowed = {node.name for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+    shadowed.update(node.arg for node in ast.walk(tree) if isinstance(node, ast.arg))
+    shadowed.update(node.id for node in ast.walk(tree)
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)))
+    for statement in getattr(tree, "body", []):
+        if isinstance(statement, (ast.Import, ast.ImportFrom)):
+            for item in statement.names:
+                local = item.asname or item.name.split(".")[0]
+                if item.name == "*":
+                    shadowed.update(aliases)
+                if not (isinstance(statement, ast.ImportFrom)
+                        and item.name in exports.get(statement.module, set())):
+                    shadowed.add(local)
+    return {local: canonical for local, canonical in aliases.items() if local not in shadowed}
+
+
+def _public_port_trace_schemas(tree: ast.AST) -> tuple[dict, dict]:
+    """Prove flat/canonical recorder origins, independently for each value.
+
+    Retain the legacy private function name; neither a trace-shaped name nor
+    an unrelated recorder elsewhere in the file grants a schema to a value.
+    """
+    from .source_origin import ImportedAPIs, capture_api
+    origins = ImportedAPIs(tree)
+    if not any(isinstance(node, ast.Call) and capture_api(origins.resolve(node.func, node))
+               for node in ast.walk(tree)):
+        return {}, {}
+    definitions = [node for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))]
+    names = [node.name for node in definitions]
+    definitions = [node for node in definitions if names.count(node.name) == 1]
+    by_name = {node.name: node for node in definitions}
+    # A helper passed around as a value may have callers outside this local
+    # proof. Do not give its parameters a schema based on only visible calls.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and node.id in by_name:
+            parent = origins.parents.get(node)
+            if not (isinstance(parent, ast.Call) and parent.func is node
+                    and origins.local_function(node, parent) is by_name[node.id]):
+                by_name.pop(node.id, None)
+    totals = {}
+    for call in ast.walk(tree):
+        if (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+                and call.func.id in by_name
+                and origins.local_function(call.func, call) is by_name[call.func.id]):
+            totals[call.func.id] = totals.get(call.func.id, 0) + 1
+
+    def scope_nodes(definition):
+        pending, result = [definition], []
+        while pending:
+            node = pending.pop()
+            result.append(node)
+            pending.extend(child for child in ast.iter_child_nodes(node)
+                           if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)))
+        return result
+
+    incoming, local_schemas = {}, {}
+    for _ in range(len(definitions) + 2):
+        calls, local_schemas = {}, {}
+        for definition in definitions:
+            parameters = [*definition.args.posonlyargs, *definition.args.args]
+            schemas = {parameter.arg: incoming[definition.name][index]
+                       for index, parameter in enumerate(parameters) if index in incoming.get(definition.name, {})}
+            nodes = scope_nodes(definition)
+            assignments = {}
+            for node in nodes:
+                if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for target in targets:
+                        if isinstance(target, ast.Name):
+                            assignments.setdefault(target.id, []).append(node.value)
+
+            def schema(expression):
+                if isinstance(expression, ast.Await):
+                    expression = expression.value
+                    api = capture_api(origins.resolve(expression.func, expression)) if isinstance(expression, ast.Call) else None
+                    if api == "capture_protocol_event_trace":
+                        return ("protocol_result", None)
+                    if api == "capture_protocol_event_traces":
+                        return ("protocol_groups", None)
+                    if api == "capture_public_port_trace":
+                        signals = expression.args[2] if len(expression.args) > 2 else next(
+                            (keyword.value for keyword in expression.keywords if keyword.arg == "signal_names"), None)
+                        if isinstance(signals, (ast.List, ast.Tuple)) and signals.elts and all(
+                            isinstance(item, ast.Constant) and isinstance(item.value, str) and item.value.isidentifier()
+                            for item in signals.elts
+                        ):
+                            values = frozenset(item.value for item in signals.elts)
+                            if len(values) == len(signals.elts):
+                                return ("result", values)
+                        if (isinstance(signals, ast.Name) and signals.id == "CONTRACT_SIGNAL_NAMES"
+                                and signals.id not in assignments and signals.id not in {parameter.arg for parameter in parameters}):
+                            return ("result", None)
+                if isinstance(expression, ast.Name):
+                    return schemas.get(expression.id)
+                if isinstance(expression, ast.Subscript) and isinstance(expression.slice, ast.Constant):
+                    base = schema(expression.value)
+                    if base and base[0] == "result" and expression.slice.value == "cycle_trace":
+                        return ("flat", base[1])
+                    if base and base[0] == "protocol_groups" and isinstance(expression.slice.value, str):
+                        return ("protocol_result", None)
+                    if base and base[0] == "protocol_result" and expression.slice.value in {"cycle_trace", "transaction_trace"}:
+                        return (expression.slice.value, None)
+                if (isinstance(expression, (ast.ListComp, ast.SetComp, ast.GeneratorExp))
+                        and len(expression.generators) == 1
+                        and isinstance(expression.elt, ast.Name)
+                        and isinstance(expression.generators[0].target, ast.Name)
+                        and expression.elt.id == expression.generators[0].target.id):
+                    return schema(expression.generators[0].iter)
+                return None
+
+            for _ in range(len(assignments) + 1):
+                previous = dict(schemas)
+                for name, values in assignments.items():
+                    kinds = [schema(value) for value in values]
+                    if kinds and kinds[0] is not None and all(kind == kinds[0] for kind in kinds):
+                        schemas[name] = kinds[0]
+                    else:
+                        schemas.pop(name, None)
+                if schemas == previous:
+                    break
+            # Builtin records may be deliberately enriched or replaced by a
+            # custom adapter. An original producer is no longer a closed schema
+            # after a visible mutation of its result, sequence or records.
+            record_targets = set()
+            for node in nodes:
+                iterator = node.iter if isinstance(node, (ast.For, ast.comprehension)) else None
+                if (isinstance(iterator, ast.Call) and iterator.args
+                        and origins.resolve(iterator.func, iterator) == 'builtins.enumerate'):
+                    iterator = iterator.args[0]
+                if iterator is not None and schema(iterator):
+                    record_targets.update(item for item in ast.walk(node.target) if isinstance(item, ast.Name))
+            record_names = {node.id for node in record_targets}
+            tainted = set(schemas) | record_names
+            while True:
+                previous = set(tainted)
+                for name, values in assignments.items():
+                    if any(isinstance(value, ast.Name) and value.id in tainted for value in values):
+                        tainted.add(name)
+                if tainted == previous:
+                    break
+            def root_name(expression):
+                while isinstance(expression, (ast.Attribute, ast.Subscript)):
+                    expression = expression.value
+                return expression.id if isinstance(expression, ast.Name) else None
+            mutated = any(
+                (isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del))
+                 and root_name(node) in tainted)
+                or (isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del))
+                    and node.id in record_names and node not in record_targets)
+                or (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and root_name(node.func.value) in tainted
+                    and node.func.attr not in {'get', 'items', 'keys', 'values', 'copy', 'count', 'index'})
+                for node in nodes)
+            if mutated:
+                schemas.clear()
+            local_schemas[definition.name] = schemas
+            for call in nodes:
+                if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name):
+                    continue
+                callee = call.func.id
+                if callee not in by_name or origins.local_function(call.func, call) is not by_name[callee]:
+                    continue
+                arguments = {index: value for index, value in enumerate(call.args)}
+                if callee in by_name:
+                    slots = [*by_name[callee].args.posonlyargs, *by_name[callee].args.args]
+                    for keyword in call.keywords:
+                        for index, parameter in enumerate(slots):
+                            if keyword.arg == parameter.arg:
+                                arguments[index] = keyword.value
+                for index, argument in arguments.items():
+                    shadowed = callee in assignments or callee in {p.arg for p in parameters}
+                    calls.setdefault(callee, {}).setdefault(index, []).append(None if shadowed else schema(argument))
+        updated = {}
+        for callee, slots in calls.items():
+            for index, kinds in slots.items():
+                if (callee in by_name and len(kinds) == totals[callee] and kinds[0] is not None
+                        and kinds[0][0] in {"flat", "cycle_trace", "transaction_trace"}
+                        and all(kind == kinds[0] for kind in kinds)):
+                    updated.setdefault(callee, {})[index] = kinds[0]
+        if updated == incoming:
+            break
+        incoming = updated
+    return incoming, local_schemas
 
 
 def _invalid_protocol_evidence_record_accesses(
@@ -2754,6 +3035,7 @@ def _invalid_protocol_evidence_record_accesses(
     source_index: int,
     allowed_signal_names: set[str] | frozenset[str] | None = None,
     function_parameter_traces: Mapping[str, Mapping[int, str]] | None = None,
+    *, assume_canonical_parameter_names: bool = False,
 ) -> list[str]:
     """Reject top-level fields absent from reusable protocol trace records."""
 
@@ -2783,9 +3065,16 @@ def _invalid_protocol_evidence_record_accesses(
     # Only recognize helpers whose own AST proves that one parameter indexes or
     # calls ``get`` on another parameter, so unrelated functions that merely
     # accept a record and a string are not over-classified as accessors.
-    helper_accessors: dict[str, tuple[int, int]] = {}
+    from .source_origin import ImportedAPIs
+    origins = ImportedAPIs(tree)
+    helper_accessors = {}
     for definition in ast.walk(tree):
         if not isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        body = [statement for statement in definition.body
+                if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant)
+                        and isinstance(statement.value.value, str))]
+        if definition.decorator_list or len(body) != 1 or not isinstance(body[0], ast.Return):
             continue
         positional_parameters = [
             *definition.args.posonlyargs,
@@ -2795,7 +3084,7 @@ def _invalid_protocol_evidence_record_accesses(
             parameter.arg: index
             for index, parameter in enumerate(positional_parameters)
         }
-        for node in ast.walk(definition):
+        for node in [body[0].value]:
             record_parameter: str | None = None
             key_parameter: str | None = None
             if (
@@ -2823,10 +3112,48 @@ def _invalid_protocol_evidence_record_accesses(
                 helper_accessors[definition.name] = (
                     parameter_positions[record_parameter],
                     parameter_positions[key_parameter],
+                    definition,
                 )
                 break
-    parameter_traces = function_parameter_traces or {}
-    trace_loops: list[tuple[str, str, ast.AST]] = []
+    # Legacy name hints are not origin proof. Anonymous support-source strings
+    # cannot establish which imported helper a same-named call actually targets.
+    _, flat_locals = _public_port_trace_schemas(tree)
+    errors: list[str] = []
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "get" and node.args):
+            result, key = node.func.value, node.args[0]
+        elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+            result, key = node.value, node.slice
+        else:
+            continue
+        if not (isinstance(result, ast.Name) and isinstance(key, ast.Constant) and key.value == "result"):
+            continue
+        scope = parents.get(node)
+        while scope is not None and not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            scope = parents.get(scope)
+        if isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            schema = flat_locals.get(scope.name, {}).get(result.id)
+            if schema and schema[0] == "result":
+                errors.append(
+                    "capture_public_port_trace result has no 'result' key; "
+                    f"source={source_index}, line={node.lineno}. "
+                    "Read evidence['stimulus_result'] for the coroutine return value."
+                )
+
+    def sequence_schema(expression, schemas):
+        if isinstance(expression, ast.Name):
+            return schemas.get(expression.id)
+        if isinstance(expression, ast.Subscript) and isinstance(expression.slice, ast.Constant):
+            base = sequence_schema(expression.value, schemas)
+            if base and base[0] == 'result' and expression.slice.value == 'cycle_trace':
+                return ('flat', base[1])
+            if base and base[0] == 'protocol_groups' and isinstance(expression.slice.value, str):
+                return ('protocol_result', None)
+            if base and base[0] == 'protocol_result' and expression.slice.value in allowed:
+                return (expression.slice.value, None)
+        return None
+    trace_loops: list[tuple[str, str, ast.AST, frozenset[str] | None]] = []
     for loop in ast.walk(tree):
         if isinstance(loop, ast.For):
             target, iterator, scope = loop.target, loop.iter, loop
@@ -2835,49 +3162,43 @@ def _invalid_protocol_evidence_record_accesses(
             scope = parents.get(loop, loop)
         else:
             continue
-        iterator_name: str | None = None
         record_target: ast.Name | None = target if isinstance(target, ast.Name) else None
-        if isinstance(iterator, ast.Name):
-            iterator_name = iterator.id
-        elif (
+        if (
             isinstance(iterator, ast.Call)
-            and isinstance(iterator.func, ast.Name)
-            and iterator.func.id == "enumerate"
+            and origins.resolve(iterator.func, iterator) == "builtins.enumerate"
             and iterator.args
-            and isinstance(iterator.args[0], ast.Name)
         ):
-            iterator_name = iterator.args[0].id
+            iterator = iterator.args[0]
             if (
                 isinstance(target, (ast.Tuple, ast.List))
                 and len(target.elts) == 2
                 and isinstance(target.elts[1], ast.Name)
             ):
                 record_target = target.elts[1]
-        if record_target is None or iterator_name is None:
+        if record_target is None:
             continue
-        trace_name = iterator_name if iterator_name in allowed else None
-        if trace_name is None:
-            current: ast.AST = scope
-            definition: ast.FunctionDef | ast.AsyncFunctionDef | None = None
-            while current in parents:
-                current = parents[current]
-                if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    definition = current
-                    break
-            if definition is not None:
-                positional_parameters = [
-                    *definition.args.posonlyargs,
-                    *definition.args.args,
-                ]
-                for index, parameter in enumerate(positional_parameters):
-                    if parameter.arg == iterator_name:
-                        trace_name = parameter_traces.get(definition.name, {}).get(index)
-                        break
-        if trace_name in allowed:
-            trace_loops.append((record_target.id, trace_name, scope))
+        trace_name = None
+        flat_keys = None
+        current = scope
+        definition = None
+        while current in parents:
+            current = parents[current]
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                definition = current
+                break
+        if definition is not None:
+            proven = sequence_schema(iterator, flat_locals.get(definition.name, {}))
+            if proven and proven[0] == "flat" and (proven[1] is not None or allowed_signal_names is not None):
+                trace_name = "public_port_trace"
+                flat_keys = proven[1] if proven[1] is not None else frozenset(allowed_signal_names)
+            elif proven and proven[0] in allowed:
+                trace_name = proven[0]
+        if trace_name in allowed or trace_name == "public_port_trace":
+            if trace_name == "public_port_trace" and flat_keys is not None and allowed_signal_names is not None:
+                flat_keys = flat_keys & frozenset(allowed_signal_names)
+            trace_loops.append((record_target.id, trace_name, scope, flat_keys))
 
-    errors: list[str] = []
-    for record_name, trace_name, scope in trace_loops:
+    for record_name, trace_name, scope, flat_keys in trace_loops:
         signal_aliases: set[str] = set()
         event_aliases: set[str] = set()
         for assignment in ast.walk(scope):
@@ -2926,6 +3247,26 @@ def _invalid_protocol_evidence_record_accesses(
             if is_event_access:
                 event_aliases.update(target_names)
 
+        # A reassigned alias no longer proves the original event or signal-map
+        # identity. A custom map can also be enriched in place.
+        scope_nodes = list(ast.walk(scope))
+        for alias in signal_aliases | event_aliases:
+            stores = [node for node in scope_nodes if isinstance(node, ast.Name)
+                      and node.id == alias and isinstance(node.ctx, (ast.Store, ast.Del))]
+            if len(stores) != 1:
+                signal_aliases.discard(alias)
+                event_aliases.discard(alias)
+                continue
+            if any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                   and isinstance(node.func.value, ast.Name) and node.func.value.id == alias
+                   and node.func.attr not in {'get', 'items', 'keys', 'values', 'copy'}
+                   for node in scope_nodes):
+                signal_aliases.discard(alias)
+            if any(isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+                   and node.value.id == alias and isinstance(node.ctx, (ast.Store, ast.Del))
+                   for node in scope_nodes):
+                signal_aliases.discard(alias)
+
         def is_transaction_event_access(expression: ast.AST) -> bool:
             if trace_name != "transaction_trace":
                 return False
@@ -2952,8 +3293,9 @@ def _invalid_protocol_evidence_record_accesses(
                 isinstance(expression, ast.Call)
                 and isinstance(expression.func, ast.Name)
                 and expression.func.id in helper_accessors
+                and origins.local_function(expression.func, expression) is helper_accessors[expression.func.id][2]
             ):
-                record_position, key_position = helper_accessors[expression.func.id]
+                record_position, key_position = helper_accessors[expression.func.id][:2]
                 return bool(
                     len(expression.args) > max(record_position, key_position)
                     and isinstance(expression.args[record_position], ast.Name)
@@ -3000,8 +3342,9 @@ def _invalid_protocol_evidence_record_accesses(
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Name)
                 and node.func.id in helper_accessors
+                and origins.local_function(node.func, node) is helper_accessors[node.func.id][2]
             ):
-                record_position, key_position = helper_accessors[node.func.id]
+                record_position, key_position = helper_accessors[node.func.id][:2]
                 if (
                     len(node.args) > max(record_position, key_position)
                     and isinstance(node.args[record_position], ast.Name)
@@ -3037,7 +3380,13 @@ def _invalid_protocol_evidence_record_accesses(
                 and isinstance(node.slice.value, str)
             ):
                 signal_key = node.slice.value
-            if key is not None and key not in allowed[trace_name]:
+            if trace_name == "public_port_trace" and key is not None and key not in (flat_keys or ()):
+                errors.append(
+                    f"public_port_trace snapshot has no captured public signal {key!r}; "
+                    f"source={source_index}, line={node.lineno}. Flat snapshots contain only "
+                    "the exact signal_names passed to capture_public_port_trace; do not invent event/trigger or nested signals fields."
+                )
+            if trace_name != "public_port_trace" and key is not None and key not in allowed[trace_name]:
                 signal_guidance = ""
                 if allowed_signal_names:
                     candidates = get_close_matches(
@@ -3073,7 +3422,7 @@ def _invalid_protocol_evidence_record_accesses(
                 )
             if isinstance(node, ast.Compare) and trace_name == "transaction_trace":
                 operands = [node.left, *node.comparators]
-                for left, right in zip(operands, operands[1:]):
+                for comparison_index, (left, right) in enumerate(zip(operands, operands[1:])):
                     event_side: ast.AST | None = None
                     literal_side: ast.AST | None = None
                     if is_transaction_event_access(left):
@@ -3082,9 +3431,18 @@ def _invalid_protocol_evidence_record_accesses(
                         event_side, literal_side = right, left
                     if event_side is None or literal_side is None:
                         continue
-                    invalid_values = sorted(
-                        literal_strings(literal_side) - transaction_event_values
-                    )
+                    values = literal_strings(literal_side)
+                    invalid_values = sorted(values - transaction_event_values)
+                    # A membership compatibility tuple containing a real
+                    # canonical event plus an impossible alias has exactly the
+                    # same truth table over this closed recorder enum as its
+                    # canonical subset. It cannot hide a missing observation.
+                    # Unsupported-only and equality spellings remain errors.
+                    if (isinstance(node.ops[comparison_index], (ast.In, ast.NotIn))
+                            and literal_side is right
+                            and isinstance(literal_side, (ast.Tuple, ast.List, ast.Set))
+                            and values & transaction_event_values):
+                        invalid_values = []
                     if invalid_values:
                         errors.append(
                             "transaction_trace record['event'] uses unsupported "
@@ -3097,77 +3455,6 @@ def _invalid_protocol_evidence_record_accesses(
     return sorted(set(errors))
 
 
-def _called_protocol_trace_parameter_hints(
-    tree: ast.AST,
-) -> dict[str, dict[int, str]]:
-    """Infer trace-typed arguments passed from tests into support helpers.
-
-    Extension assertions commonly filter ``transaction_trace`` into local
-    ``accepted``/``retired`` lists before passing those records to a reference
-    oracle. Preserve the canonical record type across that call boundary so an
-    oracle cannot read invented fields merely because the list was renamed.
-    """
-
-    hints: dict[str, dict[int, str]] = {}
-    for definition in ast.walk(tree):
-        if not isinstance(definition, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            continue
-        aliases: dict[str, str] = {}
-        for parameter in [*definition.args.posonlyargs, *definition.args.args]:
-            if parameter.arg.endswith("transaction_trace"):
-                aliases[parameter.arg] = "transaction_trace"
-            elif parameter.arg.endswith("cycle_trace"):
-                aliases[parameter.arg] = "cycle_trace"
-
-        changed = True
-        while changed:
-            changed = False
-            for assignment in ast.walk(definition):
-                if not isinstance(assignment, (ast.Assign, ast.AnnAssign)):
-                    continue
-                value = assignment.value
-                trace_name: str | None = None
-                if isinstance(value, ast.Name):
-                    trace_name = aliases.get(value.id)
-                elif isinstance(value, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
-                    iterator_names = [
-                        generator.iter.id
-                        for generator in value.generators
-                        if isinstance(generator.iter, ast.Name)
-                    ]
-                    iterator_types = {
-                        aliases[name] for name in iterator_names if name in aliases
-                    }
-                    if len(iterator_types) == 1:
-                        trace_name = next(iter(iterator_types))
-                if trace_name is None:
-                    continue
-                targets = (
-                    assignment.targets
-                    if isinstance(assignment, ast.Assign)
-                    else [assignment.target]
-                )
-                for target in targets:
-                    if isinstance(target, ast.Name) and aliases.get(target.id) != trace_name:
-                        aliases[target.id] = trace_name
-                        changed = True
-
-        for call in ast.walk(definition):
-            if not (
-                isinstance(call, ast.Call)
-                and isinstance(call.func, ast.Name)
-            ):
-                continue
-            for index, argument in enumerate(call.args):
-                if not isinstance(argument, ast.Name) or argument.id not in aliases:
-                    continue
-                trace_name = aliases[argument.id]
-                existing = hints.setdefault(call.func.id, {}).get(index)
-                if existing is None or existing == trace_name:
-                    hints[call.func.id][index] = trace_name
-                else:
-                    hints[call.func.id].pop(index, None)
-    return hints
 
 
 def _overlapping_unqueued_command_starts(
@@ -4449,23 +4736,15 @@ def _invalid_cocotb_time_units(tree: ast.AST, source_index: int) -> list[str]:
     """Validate literal cocotb 2.x time units before the simulator starts."""
 
     accepted = {"step", "fs", "ps", "ns", "us", "ms", "sec"}
+    from .source_origin import ImportedAPIs
+    origins = ImportedAPIs(tree)
     errors: list[str] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
-        if isinstance(node.func, ast.Attribute):
-            call_name = node.func.attr
-            is_test = (
-                call_name == "test"
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "cocotb"
-            )
-        elif isinstance(node.func, ast.Name):
-            call_name = node.func.id
-            is_test = False
-        else:
-            continue
-        is_timer = call_name == "Timer"
+        origin = origins.resolve(node.func, node)
+        is_test = origin == "cocotb.test"
+        is_timer = origin in {"cocotb.triggers.Timer", "cocotb.clock.Clock"}
         if not (is_test or is_timer):
             continue
         relevant = {"timeout_unit"} if is_test else {"unit", "units"}
@@ -4487,18 +4766,17 @@ def _invalid_cocotb_time_units(tree: ast.AST, source_index: int) -> list[str]:
     return errors
 
 
-def _standalone_awaited_trigger(statement: ast.stmt) -> str | None:
+def _standalone_awaited_trigger(statement: ast.stmt, origins=None) -> str | None:
     if not (
         isinstance(statement, ast.Expr)
         and isinstance(statement.value, ast.Await)
         and isinstance(statement.value.value, ast.Call)
     ):
         return None
-    function = statement.value.value.func
-    if isinstance(function, ast.Name):
-        return function.id
-    if isinstance(function, ast.Attribute):
-        return function.attr
+    if origins is not None:
+        origin = origins.resolve(statement.value.value.func, statement.value.value)
+        if origin and origin.startswith("cocotb.triggers."):
+            return origin.rsplit('.', 1)[-1]
     return None
 
 
@@ -4538,17 +4816,25 @@ def _unsettled_post_rising_output_reads(
 ) -> list[str]:
     """Reject output reads before the active-edge NBA/update region has settled."""
 
+    from .source_origin import ImportedAPIs
+    origins = ImportedAPIs(tree)
     output_names = {
         str(signal.get("name"))
         for signal in (interface_contract or {}).get("signals", [])
         if isinstance(signal, Mapping) and signal.get("direction") == "output"
     }
+    channel_roles: dict[str, set[str]] = {}
+    for signal in (interface_contract or {}).get("signals", []):
+        if isinstance(signal, Mapping) and signal.get("channel") is not None:
+            channel_roles.setdefault(str(signal["channel"]), set()).add(str(signal.get("role", "")))
+    handshake_channels = {name for name, roles in channel_roles.items() if {"valid", "ready"} <= roles}
     handshake_output_names = {
         str(signal.get("name"))
         for signal in (interface_contract or {}).get("signals", [])
         if isinstance(signal, Mapping)
         and signal.get("direction") == "output"
         and signal.get("channel") is not None
+        and str(signal["channel"]) in handshake_channels
         and signal.get("role") in {"valid", "ready", "payload", "last"}
     }
     if not output_names:
@@ -4565,7 +4851,7 @@ def _unsettled_post_rising_output_reads(
         rising_line = incoming_rising_line
         status_settled = incoming_status_settled
         for statement in statements:
-            trigger = _standalone_awaited_trigger(statement)
+            trigger = _standalone_awaited_trigger(statement, origins)
             if trigger in {"FallingEdge", "Edge"}:
                 rising_line = None
                 status_settled = True
@@ -4704,32 +4990,97 @@ def _name_is_unobserved_literal_alias(
             value = value.value
         return value.id if isinstance(value, ast.Name) else None
 
+    def owned(item: ast.AST) -> bool:
+        current = item
+        while current in parents:
+            current = parents[current]
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                return current is scope
+        return scope is tree
+
+    def guards(item: ast.AST) -> list[ast.AST]:
+        result = []
+        while item in parents and parents[item] is not scope:
+            item = parents[item]
+            if isinstance(item, (ast.If, ast.While)):
+                result.append(item.test)
+        return result
+
+    def observed_guard(condition: ast.AST, before: int) -> bool:
+        from multigent.verifier_tool.extensions.assertion_evidence import Flow
+        flow = Flow(scope, before)
+        def depends(node):
+            node = flow.resolve(node)
+            if isinstance(node, ast.BoolOp):
+                # An OR branch driven by a planned flag or True is not an
+                # observation guarantee. False OR arms are neutral.
+                if isinstance(node.op, ast.Or):
+                    terms = [v for v in node.values if not (isinstance(v, ast.Constant) and not v.value)]
+                    return bool(terms) and all(depends(v) for v in terms)
+                if any(isinstance(v, ast.Constant) and not v.value for v in node.values):
+                    return False
+                return any(depends(v) for v in node.values)
+            if isinstance(node, ast.Compare) and len(node.ops) == len(node.comparators) == 1:
+                if ast.dump(node.left) == ast.dump(node.comparators[0]):
+                    return False
+            return flow.observed(node, set())
+        return depends(condition)
+
     def literal_alias(candidate: str, before_line: int, seen: set[str]) -> bool:
         if candidate in seen:
             return False
-        assignments: list[tuple[int, ast.AST]] = []
+        assignments: list[tuple[int, ast.AST, ast.AST]] = []
         for item in ast.walk(scope):
+            if not owned(item):
+                continue
             if getattr(item, "lineno", before_line) >= before_line:
                 continue
             if isinstance(item, ast.Assign):
                 if any(isinstance(target, ast.Name) and target.id == candidate for target in item.targets):
-                    assignments.append((item.lineno, item.value))
+                    assignments.append((item.lineno, item.value, item))
             elif isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name) and item.target.id == candidate:
-                assignments.append((item.lineno, item.value))
+                assignments.append((item.lineno, item.value, item))
         if not assignments:
             return False
-        assignment_line, value = max(assignments, key=lambda item: item[0])
+        assignment_line, value, statement = max(assignments, key=lambda item: item[0])
 
+        # A contrasting literal written under an observed DUT condition is a
+        # measured flag, not an unconditional constant alias. Do not confuse
+        # the syntactically last assignment with a dominating assignment.
+        initializers = [(line, initial, initial_statement)
+                        for line, initial, initial_statement in assignments
+                        if line < assignment_line and not guards(initial_statement)]
+        for line, initial, initial_statement in ([max(initializers, key=lambda item:item[0])] if initializers else []):
+            try:
+                contrasting = ast.literal_eval(initial) != ast.literal_eval(value)
+            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+                continue
+            if contrasting and any(observed_guard(g, assignment_line) for g in guards(statement)):
+                return False
+
+        escaped_aliases = {candidate}
+        while True:
+            previous_aliases = set(escaped_aliases)
+            for item in ast.walk(scope):
+                if (owned(item) and isinstance(item, (ast.Assign, ast.AnnAssign))
+                        and isinstance(item.value, ast.Name) and item.value.id in escaped_aliases
+                        and assignment_line < getattr(item, 'lineno', -1) < before_line):
+                    targets = item.targets if isinstance(item, ast.Assign) else [item.target]
+                    escaped_aliases.update(target.id for target in targets if isinstance(target, ast.Name))
+            if escaped_aliases == previous_aliases:
+                break
         for item in ast.walk(scope):
+            if not owned(item):
+                continue
             line = getattr(item, "lineno", -1)
             if not assignment_line < line < before_line:
                 continue
-            if isinstance(item, ast.AugAssign) and base_name(item.target) == candidate:
+            if isinstance(item, ast.AugAssign) and base_name(item.target) in escaped_aliases:
                 return False
             if isinstance(item, (ast.Assign, ast.AnnAssign)):
                 targets = item.targets if isinstance(item, ast.Assign) else [item.target]
                 if any(
-                    base_name(target) == candidate
+                    base_name(target) in escaped_aliases
                     and not isinstance(target, ast.Name)
                     for target in targets
                 ):
@@ -4737,8 +5088,23 @@ def _name_is_unobserved_literal_alias(
             if (
                 isinstance(item, ast.Call)
                 and isinstance(item.func, ast.Attribute)
-                and base_name(item.func.value) == candidate
+                and base_name(item.func.value) in escaped_aliases
             ):
+                return False
+            if isinstance(item, ast.Call) and any(
+                isinstance(node, ast.Name) and node.id in escaped_aliases
+                for value in [*item.args, *(keyword.value for keyword in item.keywords)]
+                for node in ast.walk(value)
+            ):
+                from .source_origin import ImportedAPIs
+                origin = ImportedAPIs(tree).resolve(item.func, item)
+                if (origin in {'builtins.len', 'builtins.int', 'builtins.str', 'builtins.bool',
+                               'builtins.float', 'builtins.list', 'builtins.tuple', 'builtins.dict'}
+                        and len(item.args) == 1 and not item.keywords):
+                    continue
+                # An owned or imported collector may update a passed container.
+                # Unknown side effects cannot prove that the initializer is still
+                # the observation at the later checked-stimulus boundary.
                 return False
 
         if isinstance(value, ast.Name):

@@ -1,5 +1,7 @@
 """Known-operation directed and randomized vector generation."""
 
+from .solver_dag import OperationSolverDAG, SolverDAGError, SolverTargetResult, record_solver_fallback
+
 from .stimulus_generator import (
     canonical_bin_dispositions,
     CanonicalStimulusGenerationError,
@@ -13,6 +15,10 @@ from .stimulus_generator import (
 )
 
 __all__ = [
+    "OperationSolverDAG",
+    "SolverDAGError",
+    "SolverTargetResult",
+    "record_solver_fallback",
     "canonical_bin_dispositions",
     "CanonicalStimulusGenerationError",
     "evaluate_canonical_operation",

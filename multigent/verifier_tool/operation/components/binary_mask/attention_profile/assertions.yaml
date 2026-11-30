@@ -1,0 +1,30 @@
+external_invariants: [mask.excluded_zero, mask.kept_value]
+feature_checks:
+  dimensions: [the score, binary mask, and masked-score tensors contain exactly the same declared fixed Q by S coordinates]
+  score_values: [scaled input scores are decoded independently using their declared signed width, including both extrema]
+  mask_values: [zero means drop and one means keep; no polarity inversion is accepted]
+  sparsity_patterns: [empty, singleton, partial, and dense rows are classified from accepted mask elements]
+  masked_values: [each emitted masked score is classified from the actual signed output]
+  mask_effects: [active scores are preserved bit-exactly and inactive nonzero scores are forced to zero]
+required_properties:
+  oracle_equivalence:
+    applies_when: always
+    check: Every transferred masked score equals the independent binary-keep oracle for the corresponding accepted score and mask element.
+  binary_mask_legality:
+    applies_when: always
+    check: Every accepted mask element is exactly zero or one; the base profile uses an unsigned one-bit mask transport.
+  mask_polarity:
+    applies_when: always
+    check: Mask value one preserves the score and mask value zero drops it to zero.
+  coordinate_alignment:
+    applies_when: always
+    check: Score and mask elements are paired at the same Q by S coordinate even when their input channels stall independently.
+  accepted_input_accounting:
+    applies_when: always
+    check: Count accepted score and mask elements independently; every paired coordinate produces exactly one output with no loss, duplication, or cross-coordinate mixing.
+  output_stability_under_backpressure:
+    applies_when: output ready can be low
+    check: Once output valid is asserted, the masked score and valid remain stable until the transfer is accepted.
+  reset_abort_no_ghost_result:
+    applies_when: reset can interrupt work
+    check: Reset discards pending unpaired and paired pre-reset inputs and no ghost masked result appears after reset.

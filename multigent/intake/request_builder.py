@@ -130,6 +130,7 @@ def build_verification_context(
     *,
     user_request: str,
     architecture_dir: Path | None = None,
+    verification_policy_overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble independent context for the Verifier Agent.
 
@@ -150,7 +151,8 @@ def build_verification_context(
     )
     return {
         "user_request": request,
-        "verification_policy": project["verification_policy"],
+        "verification_policy": resolve_verification_policy(
+            project["verification_policy"], verification_policy_overrides),
         "frozen_architecture": frozen,
         "architect_operation_metadata": operation_metadata,
         # The deterministic runner currently supplies no parameter overrides.
@@ -159,7 +161,8 @@ def build_verification_context(
             "elaboration": "declared_defaults",
             "parameter_overrides": {},
             "declared_parameter_defaults": {
-                str(parameter["name"]): parameter["default_value"]
+                str(parameter["name"]): (parameter["default_value"]
+                                         if "default_value" in parameter else parameter["value"])
                 for parameter in frozen["architecture_contract"].get("parameters", [])
             },
         },
@@ -168,3 +171,33 @@ def build_verification_context(
             "includes_rtl_generator_output": False,
         },
     }
+
+
+def resolve_verification_policy(defaults, overrides=None) -> dict[str, Any]:
+    """Resolve execution policy without changing the frozen hardware contract."""
+    policy = {**defaults, **(overrides or {})}
+    enabled = policy.get("randomized_stimulus_enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError("randomized_stimulus_enabled must be a boolean")
+    if not enabled:
+        policy["randomized_transactions_minimum"] = 0
+    if int(policy.get("randomized_transactions_minimum", 0)) < 0:
+        raise ValueError("randomized_transactions_minimum must be nonnegative")
+    return policy
+
+
+def refresh_verification_context(state: Mapping[str, Any], *, context_factory=None):
+    """Reload frozen inputs while preserving run policy across every repair/gate."""
+    from copy import deepcopy
+    from multigent.verifier_tool.generation import OPTIONS_KEY
+
+    context = (context_factory or build_verification_context)(
+        user_request=state["user_request"],
+        architecture_dir=Path(state.get("architecture_dir", WORKSPACE_ROOT / "architecture")))
+    previous = state.get("verification_context") or {}
+    if "verification_policy" in previous:
+        context["verification_policy"] = resolve_verification_policy(
+            context["verification_policy"], previous["verification_policy"])
+    if OPTIONS_KEY in previous:
+        context[OPTIONS_KEY] = deepcopy(previous[OPTIONS_KEY])
+    return context

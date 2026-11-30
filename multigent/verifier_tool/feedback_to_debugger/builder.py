@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Mapping
+from pathlib import PurePosixPath
+import re
 from typing import Any
 
 
@@ -52,6 +54,52 @@ def bound_debugger_evidence(value: Any, limit: int = 6000) -> Any:
     return copy.deepcopy(value)
 
 
+def execution_failure_feedback(report: Mapping[str, Any], limit: int = 6000) -> dict[str, Any]:
+    """Project measured simulation evidence for a repair prompt.
+
+    A summary status without exceptions/traceback cannot guide a real repair.
+    Select measured execution evidence only, never evaluator scores or advice.
+    The complete original report stays in the runner-owned artifacts.
+    """
+    keys = ('stage', 'status', 'failure_class', 'exception_type', 'diagnostic',
+            'tests', 'failures', 'worker_error', 'failure_evidence', 'stdout', 'stderr')
+    # Remove incidental absolute storage paths BEFORE bounding strings. Otherwise
+    # truncation can start inside a path and leave a misleading directory fragment
+    # that the model-input boundary can no longer recognize as a path. Keep file
+    # basenames, line numbers, exceptions, snapshots and full original reports.
+    def project(value, key=None):
+        if isinstance(value, str):
+            if key == 'file':
+                path = PurePosixPath(value)
+                if path.parent.name in {'tests', 'reference'}:
+                    return '/'.join(path.parts[-2:])
+            return re.sub(r'''(?<![A-Za-z0-9_:])/(?:[^/\s"'<>:\[\](),;]+/)+[^/\s"'<>:\[\](),;]+''',
+                          lambda match: PurePosixPath(match.group(0)).name, value)
+        if isinstance(value, Mapping):
+            return {key: project(item, key) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [project(item) for item in value]
+        return copy.deepcopy(value)
+    selected = {key: report[key] for key in keys if key in report}
+    coverage = report.get('functional_coverage')
+    if not selected.get('failure_evidence') and isinstance(coverage, Mapping) and coverage.get('failure_records'):
+        selected['failure_evidence'] = coverage['failure_records']
+    feedback = bound_debugger_evidence(project(selected), limit)
+
+    failed_modules = [row for row in (report.get('module_results') or ())
+                      if isinstance(row, Mapping) and (row.get('status') != 'PASS' or row.get('tests') != 1)]
+    if failed_modules:
+        # Aggregated runs keep logs on the individual workers. Share the log
+        # budget across failed workers and keep structured records only once.
+        module_keys = ('test_modules', 'status', 'failure_class', 'worker_error', 'stdout', 'stderr')
+        module_limit = max(300, limit // len(failed_modules))
+        feedback['module_failures'] = bound_debugger_evidence(project([
+            {key: row[key] for key in module_keys if key in row}
+            for row in failed_modules
+        ]), module_limit)
+    return feedback
+
+
 def build_failed_run_artifacts(
     verification_evidence: Mapping[str, Any],
     *,
@@ -91,6 +139,7 @@ def build_failed_run_artifacts(
             "operation_sampling": list(
                 coverage_report.get("operation_sampling", [])
             ),
+            "component_execution": copy.deepcopy(coverage_report.get("component_execution", [])),
         }
 
     selected_ledger = None

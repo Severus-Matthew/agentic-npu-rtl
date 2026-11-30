@@ -5,6 +5,7 @@ from .builder import (
     bound_debugger_evidence,
     build_failed_run_artifacts,
     build_verifier_debugger_feedback,
+    execution_failure_feedback,
     validate_verifier_debugger_feedback,
 )
 
@@ -13,5 +14,6 @@ __all__ = [
     "bound_debugger_evidence",
     "build_failed_run_artifacts",
     "build_verifier_debugger_feedback",
+    "execution_failure_feedback",
     "validate_verifier_debugger_feedback",
 ]

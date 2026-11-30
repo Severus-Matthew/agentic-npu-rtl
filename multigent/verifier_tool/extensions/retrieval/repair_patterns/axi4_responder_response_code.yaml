@@ -1,0 +1,10 @@
+api: multigent.verifier_tool.protocol.stimulus.drivers.axi4_outstanding.serve_axi4_protocol_transactions
+source_match: runtime_diagnostic
+exception_type: Axi4OutstandingDriveError
+detail_pattern: 'AXI4 responder (?:read_response|write_response) expects a scalar response code; received a mapping'
+source_designs: [axi_id_flat, axi_id_namespace_remapper]
+symptom: An AXI4 responder response policy supplies a mapping where the responder needs a scalar code.
+applies_when: The protocol responder identifies a mapping passed as read_response or write_response or returned from its policy callback.
+confirm: Trace the named option to its literal or callback return. The request mapping is the callback input and the selected RRESP or BRESP code is its output.
+repair: Supply an integer response code or a callback that returns the desired code for the accepted request. Keep any contract-required response sidebands in an appropriate driver or component with explicit sideband bindings.
+limit: This policy controls the response code only. Preserve required ID, payload, LAST, and sideband checking as declared by the contract.

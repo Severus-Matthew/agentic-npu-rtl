@@ -1,0 +1,9 @@
+id: check.reset_release_receiving_edges
+evidence: checker_counterexample
+domains: [protocol, lifecycle]
+query: 'reset.{0,30}release.{0,26}(synchron|stage|destination)|destination.{0,25}reset release|reset release.{0,22}receiving'
+source_designs: [apb_cross_clock, apbxclk]
+applies_when: Asynchronous reset assertion is followed by a contract-defined synchronous release in a receiving clock domain.
+check: Observe the source reset presented at each receiving edge and the settled public reset output for that edge. Count receiving edges from the first eligible sample, using one as the first edge. Qualify both assertion and coverage with the same sampling relation.
+stimulus: Exercise different source-to-receiver clock offsets. Compare legal release with otherwise identical traces that release on an earlier or later receiving edge.
+limit: The contract defines the reset polarity, required number or range of stages, and which public output proves release.

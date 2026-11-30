@@ -1,0 +1,10 @@
+api: multigent.verifier_tool.contract_coverage
+source_match: runtime_diagnostic
+exception_type: CoverageRuntimeError
+detail_pattern: 'Uncaught test cancellation is not a completed checked test; handle cancellation narrowly around cleanup awaits without suppressing body failures'
+source_designs: [aes_control_flat, aes_manual_automatic_control, axi_id_flat, axi_id_namespace_remapper, obi_atop_flat, obi_atomic_memory_resolver, reduction_layer, replicated_u16_reduction, tlul_sram_flat, tlul_sram_integrity_adapter]
+symptom: The verifier test exits through cancellation before producing a completed checked result.
+applies_when: The active runtime reports that cancellation escaped the authored test.
+confirm: Inspect the first body or peer failure and its exception chain, the cancellation sender, and each task needed for checked evidence.
+repair: Keep the primary exception visible. Join required stimulus and collectors on the normal path before reporting. During failure cleanup cancel owned peers and handle only the cancellation they were sent, without swallowing unexpected peer exceptions or a body assertion.
+limit: Establish the initiating failure from the original exception chain, task state, and simulator evidence.

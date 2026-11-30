@@ -1,0 +1,10 @@
+api: multigent.verifier_tool.contract_coverage
+source_match: validation
+detail_pattern: >-
+  Test source is missing # === LLM-GENERATED OPERATION ASSERTIONS ===
+source_designs: [mase_rmsnorm_flat, spmv]
+symptom: An authored operation test is missing its required assertion-section marker.
+applies_when: The static structure validator reports this exact section marker missing in an owning operation test.
+confirm: Inspect the authored test for executable checks with exact feature annotations and contract-bound observations. Verify whether the issue is only the missing section or also missing checks.
+repair: Insert the exact section marker once in the owned source where the local operation assertions are defined. Keep their actual assertions and per-feature annotations. Implement missing checks and call them from the owning test if the required logic is absent.
+limit: The section marker identifies existing checker source. It cannot satisfy a missing behavioral assertion or authorize editing the code-generated monitor.

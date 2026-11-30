@@ -79,7 +79,7 @@ For ready/valid protocols:
 
 A legal randomized source pattern is: optionally idle before a beat -> assert valid+payload -> hold both until ready -> handshake -> deassert or present next beat.
 
-### 4. Cover the contract, not a benchmark template
+### 4. Cover the declared contract
 Derive directed cases from actual operations, datatypes, runtime bounds, parameters, partial-vector/tile behavior, and error rules.
 
 The runtime supplies a deterministic interface coverage plan instantiated from
@@ -97,6 +97,31 @@ COVERAGE_OBLIGATIONS = {
 Across all generated test modules, cover every supplied obligation ID and invent no
 additional ID. Implement the listed bins and checks in executable cocotb behavior;
 the declaration provides traceability but does not replace the test logic.
+
+`test_files` contains executable cocotb test modules. Put utility-only shared
+drivers, checkers and numerical helpers in `reference_files`; import them from
+`reference`. These utility files need no coverage declaration and are not listed
+in the regression plan. A coverage declaration belongs to the test that actually
+executes and measures the behavior, not to every Python helper it imports.
+Use `tests/test_<feature>.py`, `reference/<feature>_common.py`, and
+`reference/<feature>_reference.py` for tests, shared helpers, and independent
+numerical models respectively; substitute a valid Python identifier for
+`<feature>`. For domain-scoped generation, preserve the requested domain prefix:
+`test_<domain>_<feature>.py`, `<domain>_<feature>_common.py`, and
+`<domain>_<feature>_reference.py`. Import helpers with, for example,
+`from reference.filter_common import drive_inputs`. List only `test_filter` in
+`verification_plan.test_modules` and regression groups. Common/reference files
+must not register `@cocotb.test` entrypoints. They still undergo syntax, import,
+capability and reachable extension checks; the filename alone never exempts a
+test or checker from validation.
+Pass required configuration and callbacks explicitly into shared helpers.
+Tool-generated test-module names are not injected into reference modules; avoid
+importing a test module back into its helper to obtain them.
+Custom sampling observers referenced by `OPERATION_SAMPLING_BINDINGS`, and their
+pure observer helpers, must remain local synchronous definitions in the owning
+test module because the observer API inspects those bodies. Do not move these
+observers into common files or substitute imported aliases. This API-specific
+placement requirement takes precedence over the ordinary shared-helper rule.
 
 If the task lists operations that could not be compiled into deterministic metadata,
 their contract-required lifecycle obligations (`operation.<name>.*`) are still part of

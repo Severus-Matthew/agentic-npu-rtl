@@ -1,0 +1,13 @@
+api: multigent.verifier_tool.capture_public_port_trace
+source_match: validation
+detail_pattern: '\bpublic_port_trace snapshot has no captured public signal '
+source_designs: []
+symptom: A flat public trace is indexed with a key that was not captured.
+applies_when: The trace ABI validator identifies an unknown key in a capture_public_port_trace snapshot.
+confirm: Inspect the capture call's signal_names and the frozen interface's exact signal names.
+repair: >-
+  Access each flat cycle snapshot directly by its exact captured public
+  signal name. Include a required signal in the capture bindings if it is
+  declared and observable. Verify the captured keys before using them in a
+  checker.
+limit: Flat public snapshots contain sampled signal values. Protocol event fields require an appropriate event recorder.

@@ -1,0 +1,8 @@
+id: check.independent_memory_and_control_state
+domains: [lifecycle, protocol]
+query: '\bdma\b|memory copy|register.write|address increment|byte order|digest'
+source_designs: [dma, dma_flat_wrapper, gemm_golden, hmac, hmac_flat_wrapper, int8_gemm, int8_gemm_hls_golden, opentitan_dma_abort_and_chunking, opentitan_hmac_context_switch]
+applies_when: The effect of a command is visible through a result register, downstream memory interface, or status field.
+check: Compute destination addresses, expected data, and status from accepted writes and commands. Compare visible effects and preserve checks for unrelated bytes or registers.
+stimulus: Vary neighboring values, base addresses, and lane placement independently. Change one configuration field at a time when testing decode.
+limit: Derive effective byte order, transfer width, and legal commands from the frozen contract.

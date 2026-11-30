@@ -1,0 +1,29 @@
+external_invariants: [scale.zero_preserved, scale.equal_inputs, scale.monotonic]
+feature_checks:
+  dimensions: [the scaled score tensor contains exactly the declared fixed Q by S coordinates]
+  score_values: [input scores are decoded as signed integers at the declared width, including both extrema]
+  rounding: [the exact signed product is shifted with arithmetic-floor semantics and discarded fractions are classified by input sign]
+  scaled_values: [each converted output is classified from the actual emitted signed value]
+  attenuation: [zero remains zero and nonzero magnitude reduction is observed when the declared reciprocal-square-root coefficient is below one]
+required_properties:
+  oracle_equivalence:
+    applies_when: always
+    check: Every transferred scaled score equals the independent signed fixed-point multiplier and arithmetic-shift oracle using the contract-derived round(2^F/sqrt(D)) coefficient.
+  coefficient_derivation:
+    applies_when: always
+    check: The implemented coefficient equals round(2^scale_shift/sqrt(head_dimension)); a nearby hard-coded coefficient is not accepted.
+  arithmetic_shift_semantics:
+    applies_when: always
+    check: Negative non-divisible products round toward negative infinity exactly as a signed arithmetic right shift, never toward zero and never as a logical shift.
+  stage_order:
+    applies_when: always
+    check: Signed score decode precedes exact fixed-point multiplication, arithmetic power-of-two shift, and declared result conversion in that order.
+  accepted_input_accounting:
+    applies_when: always
+    check: Count accepted score elements independently; every accepted element produces exactly one associated output with no loss, duplication, or reordering.
+  output_stability_under_backpressure:
+    applies_when: output ready can be low
+    check: Once output valid is asserted, the scaled score and valid remain stable until the transfer is accepted.
+  reset_abort_no_ghost_result:
+    applies_when: reset can interrupt work
+    check: Reset discards any pending pre-reset score and no ghost scaled result appears after reset.

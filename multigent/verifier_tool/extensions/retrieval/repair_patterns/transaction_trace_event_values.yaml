@@ -1,0 +1,10 @@
+api: multigent.verifier_tool.capture_protocol_event_trace
+source_match: validation
+detail_pattern: >-
+  transaction_trace record\['event'\] uses unsupported literal value\(s\) .+; source=\d+, line=\d+\. The reusable trace emits only
+source_designs: [wbm2axisp]
+symptom: The validated consumer uses an undeclared event literal in a captured transaction trace.
+applies_when: The static trace ABI validator identifies an unsupported value compared against the reusable transaction record's event field.
+confirm: Read the captured record at a real accepted request and each relevant terminal event. Determine whether the predicate needs acceptance, success, error, generic completion, or cancellation.
+repair: Compare canonical transaction event names. Use accepted for request acceptance and cancelled for cancellation. Use success or error when the transaction defines those outcomes, and completed where it has an outcome-neutral completion. For a count that covers all accepted completions, include every terminal response outcome allowed by that contract.
+limit: Preserve the identified transaction, response semantics, reset epoch, and request ID association. Custom traces may use a different vocabulary. A vocabulary fix alone does not establish that the corrected campaign drives legal traffic.

@@ -1,5 +1,10 @@
 # Lifecycle Policy Pool
 
+Select the rule that identifies job acceptance and retirement, then bind
+reset, busy, completion, error, and overlap behavior. A register-started
+job also needs the corresponding control-plane actions. The
+[lifecycle domain](../../lifecycle/README.md) executes the resolved policy.
+
 This pool defines **how a job behaves**. The Lifecycle Feature Catalog defines
 **how that behavior is verified**. Signal names still come from role bindings.
 
@@ -119,10 +124,7 @@ internal wires). Such an operation must also carry a
 raises if it is missing when either `job_acceptance` or `completion_style`
 selects the value, and raises if it is present when neither does.
 
-Abridged illustration (the full real sequence, which also writes `ap_continue`
-before the pointer registers, is in
-`benchmark/int8_gemm_hls_golden/architecture_contract.yaml`, key
-`operations[].lifecycle_control_plane_sequence`):
+Abridged control-plane sequence:
 
 ```yaml
 control_plane_sequence:
@@ -157,15 +159,15 @@ Consequences elsewhere in the tool (all verified in code, not aspirational):
 
 - There is no command opcode, so legal/illegal command values do not exist for
   this source. `job_accept_channels` is built from the interface (a channel whose
-  payload has the `command` semantic class); for the HLS benchmark interface it
-  is empty. When it is empty, the metadata compiler synthesizes each memory
+  payload has the `command` semantic class). When there is no command channel,
+  the metadata compiler synthesizes each memory
   object's base-pointer fields (`byte_order: little`, `address_sequence:
   contiguous`, `word_stride_bytes` = bus width in bytes) from
   `job_start.actions[].value_from` instead
   (`architect_metadata.py::_control_plane_sequence_pointer_fields`).
 - Lifecycle event detection is the stateful AXI4-Lite tracker in
-  `lifecycle/assertion/control_plane_sequence_tracker.py`; stimulus is
-  `lifecycle/stimulus/cocotb.py::drive_control_plane_sequence`.
+  `lifecycle/components/control_plane_sequence/tracker.py`; stimulus is
+  `lifecycle/components/control_plane_sequence/driver.py::drive_control_plane_sequence`.
 - `observed_via_poll` is intentionally weaker than
   `next_cycle_after_retirement`: completion is known only at the granularity of
   a register read. The lifecycle checker compensates externally — a successful

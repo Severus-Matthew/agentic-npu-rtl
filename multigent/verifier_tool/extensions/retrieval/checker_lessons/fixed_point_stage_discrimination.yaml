@@ -1,0 +1,8 @@
+id: check.fixed_point_stage_discrimination
+domains: [operation]
+query: 'normaliz|reciprocal|exponent|rounding|saturation|approximation|fixed.point|reduction'
+source_designs: [mase_rmsnorm, mase_rmsnorm_flat, mase_softermax_flat, mase_softermax_o09r1, rms_norm_2d, softermax]
+applies_when: The declared mathematical stages include different ranges, fixed-point conversions or approximations.
+check: Model the complete contract arithmetic independently. Compare final qualified results and report a stage coverage hit only when the accepted inputs establish the predicate and the expected-to-observed check succeeds.
+stimulus: Choose values that cross relevant range, quantizer, or clamp boundaries and still give distinguishable final results.
+limit: Stage labels and model trace are not direct observations of internal RTL. Establish that a legal input can reach each target.

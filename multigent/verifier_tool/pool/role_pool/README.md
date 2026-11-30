@@ -1,5 +1,10 @@
 # Role Pool
 
+Use this pool to describe the meaning of public signals. Roles identify their
+function, semantic classes identify the carried values, and a protocol profile
+binds channels and fields with explicit semantics. The
+[protocol domain](../../protocol/README.md) consumes these bindings at runtime.
+
 This is one of three Architect-facing metadata pools (the other two are
 [`lifecycle_policy_pool/`](../lifecycle_policy_pool/README.md) and
 [`operation_metadata/`](../operation_metadata/README.md)). A pool is a

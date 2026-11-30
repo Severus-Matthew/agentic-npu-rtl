@@ -1,0 +1,14 @@
+api: multigent.agents.verifier.VerifierAgent
+source_match: validation
+detail_pattern: >-
+  \bpatch \d+ (?:old_text (?:must occur exactly once|was not found anywhere)|occurrence_line=\d+ does not (?:select exactly one identical old_text|match the unique old_text start line))
+source_designs: []
+symptom: A local source patch cannot identify its intended replacement.
+applies_when: The patch validator reports missing or repeated old_text or an occurrence_line mismatch.
+confirm: Read the current file and compare the exact old_text, its actual starting line, and the validator's candidate lines.
+repair: >-
+  Copy old_text from the current editable source. Use unique surrounding
+  context, or set occurrence_line to the exact one-based start for the
+  intended repeated match. For a unique match, leave occurrence_line unset
+  or use its actual start. Revalidate the local patch.
+limit: The anchor selects a replacement location only. A successful patch still needs artifact validation and execution checks.

@@ -1,0 +1,68 @@
+axi_lite_write_channel_order:
+  scope: standard_group
+  match: {protocol_profile: axi4_lite, required_channels: [write_address, write_data]}
+  description: Cover all legal independent AXI4-Lite AW/W arrival orders.
+  coverage:
+    bins:
+      - {name: address_first, intent: AW transfer precedes W transfer.}
+      - {name: data_first, intent: W transfer precedes AW transfer.}
+      - {name: same_cycle, intent: AW and W transfer together.}
+
+axi_lite_write_strobe:
+  scope: standard_channel
+  match: {protocol_profile: axi4_lite, protocol_channels: [write_data]}
+  description: Cover AXI4-Lite write-strobe masks.
+  coverage:
+    bins:
+      - {name: all_zero, intent: Accepted write with no bytes enabled.}
+      - {name: sparse, intent: Accepted partial-register write.}
+      - {name: full, intent: Accepted full-register write.}
+
+axi_lite_response_code:
+  scope: standard_channel
+  match: {protocol_profile: axi4_lite, protocol_channels: [write_response, read_data]}
+  description: Partition legal AXI4-Lite responses; EXOKAY is forbidden.
+  coverage:
+    bins:
+      - {name: okay, intent: Accepted OKAY response.}
+      - {name: slverr, required: false, intent: Accepted SLVERR for a defined error case.}
+      - {name: decerr, required: false, intent: Accepted DECERR for a defined decode error.}
+
+axi_lite_read_write_concurrency:
+  scope: standard_group
+  match: {protocol_profile: axi4_lite, required_channels: [write_address, read_address]}
+  description: Exercise independent read and write address traffic concurrently.
+  coverage:
+    bins:
+      - {name: write_only_cycle, intent: AW transfers without AR on the edge.}
+      - {name: read_only_cycle, intent: AR transfers without AW on the edge.}
+      - {name: simultaneous, intent: AW and AR transfer on the same edge.}
+
+axi_lite_address_partition:
+  scope: standard_channel
+  match: {protocol_profile: axi4_lite, protocol_channels: [write_address, read_address], required_fields: [addr]}
+  description: Cover zero, aligned, unaligned, and 4-KiB-edge register addresses.
+  coverage:
+    bins:
+      - {name: zero, intent: Accepted address zero.}
+      - {name: aligned, intent: Accepted nonzero address aligned to the data-bus width.}
+      - {name: unaligned, intent: Accepted address with nonzero low byte-lane bits.}
+      - {name: page_edge, intent: Accepted address in the first or last word of a 4-KiB page.}
+
+axi_lite_protection_partition:
+  scope: standard_field
+  match: {protocol_profile: axi4_lite, protocol_channels: [write_address, read_address], protocol_fields: [prot]}
+  description: Exercise zero and nonzero AxPROT attributes when implemented.
+  coverage:
+    bins:
+      - {name: zero, intent: Accepted AxPROT is zero.}
+      - {name: nonzero, intent: Accepted AxPROT has at least one attribute bit set.}
+
+axi_lite_outstanding_depth:
+  scope: standard_group
+  match: {protocol_profile: axi4_lite}
+  description: Cover legal AXI4-Lite multiple outstanding traffic while preserving order.
+  coverage:
+    bins:
+      - {name: one, intent: Exactly one read or write address is outstanding.}
+      - {name: multiple, intent: At least two addresses are outstanding before responses complete.}

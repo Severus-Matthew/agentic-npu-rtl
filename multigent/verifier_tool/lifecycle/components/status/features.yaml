@@ -1,0 +1,57 @@
+features:
+  busy_behavior:
+    category: lifecycle
+    scope: signal
+    match: {role: busy}
+    description: Observe the global job-active indication in idle and active states.
+    assertion: {checker: busy_tracks_active_job}
+    coverage:
+      bins:
+        - {name: idle, intent: Observe busy low with no active legal job.}
+        - {name: active, intent: Observe busy high after an accepted legal job.}
+        - {name: retired, intent: Observe busy return low after legal retirement.}
+    stimulus: {strategy: legal_job_status}
+
+  completion_behavior:
+    category: lifecycle
+    scope: signal
+    match: {role: completion}
+    description: Observe contract-defined completion and its relation to accepted work.
+    assertion: {checker: completion_matches_final_output}
+    coverage:
+      bins:
+        - {name: observed, intent: Observe completion after a legal operation.}
+        - {name: back_to_back, intent: Observe completion for consecutive legal operations.}
+    stimulus: {strategy: back_to_back_legal_jobs}
+
+  error_behavior:
+    category: lifecycle
+    scope: signal
+    match: {role: error}
+    description: Exercise the contract-defined error indication and recovery path.
+    assertion: {checker: illegal_command_errors_without_start}
+    coverage:
+      bins:
+        - {name: inactive, intent: Observe no error during legal operation.}
+        - {name: asserted, intent: Trigger and observe a defined illegal condition.}
+        - {name: recovered, intent: Observe the specified recovery behavior.}
+    stimulus: {strategy: illegal_then_legal_recovery}
+
+operation_features:
+  response_error_follows_nonokay:
+    scope: operation
+    assertion: {checker: response_error_follows_nonokay}
+    coverage: {obligations: [job_lifecycle]}
+    stimulus: {strategy: injected_error_response}
+
+  busy_tracks_active_job:
+    scope: operation
+    assertion: {checker: busy_tracks_active_job}
+    coverage: {obligations: [job_lifecycle]}
+    stimulus: {strategy: legal_job_status}
+
+  status_pulses_are_one_cycle:
+    scope: operation
+    assertion: {checker: status_pulses_are_one_cycle}
+    coverage: {obligations: [job_lifecycle]}
+    stimulus: {strategy: back_to_back_legal_jobs}

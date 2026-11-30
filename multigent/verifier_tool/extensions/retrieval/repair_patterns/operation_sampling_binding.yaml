@@ -1,0 +1,13 @@
+api: multigent.verifier_tool
+source_match: validation
+detail_pattern: '\bMissing operation sampling bindings: \['
+source_designs: []
+symptom: A declared operation coverpoint has no observation binding.
+applies_when: Operation sampling validation reports a missing binding for a coverage point.
+confirm: Identify the exact missing operation and coverpoint and the required observable event and fields.
+repair: >-
+  Add the binding to OPERATION_SAMPLING_BINDINGS using the exact declared
+  operation name and point ID. Use a compatible template or a local observer
+  with a contract-defined event and public field mapping. Validate the
+  binding and exercise a hit and a near miss.
+limit: A binding supplies observation wiring. Its predicate still needs an independent semantic control.

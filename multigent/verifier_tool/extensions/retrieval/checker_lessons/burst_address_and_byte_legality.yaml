@@ -1,0 +1,8 @@
+id: check.burst_address_and_byte_legality
+domains: [protocol]
+query: '\bburst\b|\bwlast\b|\bwstrb\b|4k|active lanes|byte.enable|strobe'
+source_designs: [dma, dma_flat_wrapper, gemm_golden, int8_gemm, int8_gemm_hls_golden, obi_to_apb, obi_to_apb_bridge, obi_to_apb_flat_wrapper, opentitan_dma_abort_and_chunking]
+applies_when: The interface declares burst geometry, legal write lanes, or descriptor address windows.
+check: Derive legal addresses and byte masks from accepted length, starting address, size, and encoding. Check boundary, last-marker position and stride independently of payload.
+stimulus: Use aligned, narrow, multi-beat and boundary-adjacent transfers where legal. Check affected and unaffected bytes independently.
+limit: Apply only the burst types, pins, and legality rules declared for the current interface.

@@ -1,0 +1,36 @@
+features:
+  command_legality:
+    category: lifecycle
+    scope: channel
+    match:
+      protocol_profile: ready_valid
+      required_roles: [valid, ready, payload]
+      required_semantic_classes: [command]
+      required_signal_matches:
+        - {role: payload, semantic_class: command}
+    description: Classify accepted commands against a machine-resolved legal encoding set.
+    assertion: {checker: legal_and_illegal_command_classification}
+    coverage:
+      bins:
+        - {name: legal, intent: Accept an opcode in the declared legal encoding set.}
+        - {name: illegal, intent: Accept an encoding outside the declared legal set.}
+    stimulus: {strategy: legal_illegal_commands}
+
+operation_features:
+  accepted_command_starts_job:
+    scope: operation
+    assertion: {checker: accepted_command_starts_job}
+    coverage: {obligations: [job_lifecycle]}
+    stimulus: {strategy: legal_command}
+
+  single_inflight_job_enforced:
+    scope: operation
+    assertion: {checker: single_inflight_job_enforced}
+    coverage: {obligations: [job_lifecycle]}
+    stimulus: {strategy: back_to_back_legal_jobs}
+
+  illegal_command_errors_without_start:
+    scope: operation
+    assertion: {checker: illegal_command_errors_without_start}
+    coverage: {obligations: [job_lifecycle]}
+    stimulus: {strategy: illegal_then_legal_recovery}

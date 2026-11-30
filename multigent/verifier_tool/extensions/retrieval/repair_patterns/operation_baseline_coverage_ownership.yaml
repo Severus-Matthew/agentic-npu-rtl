@@ -1,0 +1,9 @@
+api: multigent.verifier_tool.operation.coverage.plan
+source_match: validation
+detail_pattern: 'operation [^;\r\n]+ baseline concepts mismatch;'
+source_designs: [eltwise_layer, banked_bf16_elementwise, gemm_layer, banked_20x20_bf16_gemm, obi_atop_flat, obi_atomic_memory_resolver, reduction_layer, replicated_u16_reduction, tlul_sram_flat, tlul_sram_integrity_adapter]
+symptom: The supplied baseline coverage concepts differ from the frozen operation plan.
+applies_when: The coverage validator reports missing, wrongly sourced, or unexpected baseline concepts for the named operation.
+confirm: Compare the generated coverage items and their source fields with the deterministic baseline for the same operation and classifier profile.
+repair: Restore current baseline concepts and ownership from the deterministic plan and attach custom predicates only to delegated extension points. Reconcile target IDs, observer bindings, and coverage declarations against the resulting plan.
+limit: Case-specific behavior can require an extension alongside a deterministic baseline. Preserve the deterministic source and required obligations.

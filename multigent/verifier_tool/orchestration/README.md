@@ -1,5 +1,11 @@
 # Orchestration
 
+Read [instrumentation](instrumentation.py) to see what code the tool embeds
+in a generated testbench, [campaign](campaign.py) to see how jobs are driven,
+and [runtime](runtime.py) to see how assertions, bins, and checked jobs become
+reports. These modules connect the domains inside the tool. The
+[outer workflow](../../README.md) owns agent and simulator routing.
+
 The cross-cutting code that genuinely does not belong to any single
 verification domain ([`../protocol/`](../protocol/README.md),
 [`../operation/`](../operation/README.md),
@@ -9,10 +15,10 @@ verification domain ([`../protocol/`](../protocol/README.md),
 | File | What it orchestrates |
 |---|---|
 | `instrumentation.py` | Renders the generated cocotb testbench's contract-owned block — embeds assertion, coverage, *and* stimulus output from all three domains into one file (`render_contract_generated_block`, `install_contract_generated_block`), including a human-readable golden-model formula and worked-trace comment per `integer_matrix_multiply` operation (`render_operation_golden_model_comment_lines`, sourced from `pool/operation_metadata/canonical.py::integer_matrix_multiply_events` so it cannot drift from what the DUT check actually computes). |
-| `runtime.py` | `InterfaceCoverageTracker`/`get_coverage_tracker` — the shared runtime coverage database every domain's coverage plan is sampled into, plus `record_stimulus`/`sample_operation` used by both coverage and stimulus code. |
+| `runtime.py` | `InterfaceCoverageTracker`/`get_coverage_tracker` — the shared runtime coverage database every domain's coverage plan is sampled into, plus `record_stimulus` for checked jobs and `sample_operation` for linking recorded job evidence. |
 | `cocotb_model.py` | The `cocotb_coverage` (third-party library) coverage object model `runtime.py` builds on. |
 | `history.py` | `rebuild_stimulus_history` — aggregates the stimulus ledger across every run, domain-agnostic by construction. |
-| `campaign.py` | `run_code_owned_verification_campaign` — the fully-automatic test-generation-time driver that dispatches into `protocol/stimulus/drivers/` (AXI4-Lite, full AXI4 — via a separate multi-port register-started path for `control_plane_sequence` operations — or the LLM-declared memory-like `custom_mmio` profile) or the generic ready-valid path, samples coverage via `runtime.py`, and is what `instrumentation.py` embeds when `automatic_campaign_support()` says a design qualifies. If only arithmetic is LLM-owned, it still runs `_run_arithmetic_blocked_operation_smoke`: real protocol/lifecycle traffic without inventing a golden output. `any_operation_supported` therefore means at least one operation has an executable protocol/lifecycle path, while per-operation `supported` still means the full golden-checked campaign is available. |
+| `campaign.py` | `run_code_owned_verification_campaign` — the runtime campaign driver that dispatches into `protocol/components/` (AXI4-Lite, full AXI4 — via a separate multi-port register-started path for `control_plane_sequence` operations — or the LLM-declared memory-like `custom_mmio` profile) or the generic ready-valid path, samples coverage via `runtime.py`, and is what `instrumentation.py` embeds when `automatic_campaign_support()` says a design qualifies. If only arithmetic is LLM-owned, it still runs `_run_arithmetic_blocked_operation_smoke`: real protocol/lifecycle traffic without inventing a golden output. `any_operation_supported` therefore means at least one operation has an executable protocol/lifecycle path, while per-operation `supported` still means the full golden-checked campaign is available. |
 
 `runtime.py` evaluates protocol assertions before ordinary protocol coverage.
 On a failing edge it transactionally samples only bins explicitly marked
@@ -49,11 +55,7 @@ subordinate, `campaign.py` starts the completion-register poll immediately
 after the start transaction, while the independent AXI4 memory drivers are
 still running. The generated lifecycle monitor checks that a successful poll
 cannot precede the final declared output retirement. Polling only after the
-drivers returned concealed a falsely early `ap_done` readback. The real-RTL
-regression in
-[`../tool_regression/rtl/test_int8_gemm_hls_golden.py`](../tool_regression/rtl/test_int8_gemm_hls_golden.py)
-copies the golden Verilog into a temporary directory and mutates only that readback bit;
-golden passes and the mutant fails `completion_matches_final_output`.
+drivers returned can conceal a falsely early `ap_done` readback.
 The same orchestration layer translates two bounded-wait failures into the
 contract feature that owns the missing progress. If a successfully issued
 control-plane start is followed by no accepted AXI4 memory traffic before the
@@ -71,11 +73,7 @@ misclassifying stale post-reset state as an ordinary start failure. The same
 bounded progress evidence assigns accepted AW requests followed by zero W
 transfers to `protocol.<group>.write_address_and_data_are_independent`.
 The automatic campaign now dispatches this policy to a separate multi-port
-AXI4/control-plane path instead of the generic single-manager AXI4 path. The
-unchanged HLS RTL now passes the normal generated TB with all 152 required
-bins, no assertion failures, and a PASS ledger. Individual checker/bin
-qualification is tracked in the HLS benchmark matrix; the manually assembled
-regression above remains smoke evidence only.
+AXI4/control-plane path.
 The control-plane campaign compiles timing and page-split variants from the
 resolved protocol feature plan, then reuses the AXI4 memory driver's
 first-transfer READY policy and the AXI4-Lite master's response sinks.
@@ -180,18 +178,6 @@ Read directly from `campaign.py`; none of these is fixed here.
   supply any arithmetic-dependent oracle/coverage work before it can earn
   operation correctness credit.
 
-## Historical overviews
-
-`OLD_assertion_overview.md`, `OLD_coverage_overview.md`,
-`OLD_stimulus_overview.md` are the pre-domain-first-reorg top-level READMEs
-for what used to be `assertion/`, `coverage/`, `stimulus/` (when those were
-the top-level folders and `protocol`/`lifecycle`/`operation` were nested
-inside each). Kept for their still-accurate deep documentation of the files
-that ended up here (`campaign.py`, `runtime.py`, `instrumentation.py`, etc.)
-and of the files that moved into `../protocol/`, `../operation/`,
-`../lifecycle/` — but written from the old, now-inverted directory
-structure's point of view, so treat any relative path or "this package"
-framing in them as describing the *old* layout, not this one. These should
-eventually be split apart and merged into `../protocol/`, `../operation/`,
-`../lifecycle/`, and this file, rather than kept as a separate three-file
-detour — not yet done.
+Earlier design notes are indexed in the local verifier development records.
+The current runtime and domain ownership map is in the
+[verifier library overview](../README.md).

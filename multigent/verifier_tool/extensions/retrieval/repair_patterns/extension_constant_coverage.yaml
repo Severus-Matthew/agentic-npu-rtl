@@ -1,0 +1,9 @@
+api: multigent.verifier_tool.extensions.authoring.validate_verifier_extension_bundles
+source_match: validation
+detail_pattern: 'feature_extensions\[\d+\]\.coverage is a provably constant implementation;'
+source_designs: [gemm_layer, banked_20x20_bf16_gemm, obi_atop_flat, obi_atomic_memory_resolver, tlul_sram_flat, tlul_sram_integrity_adapter]
+symptom: An extension coverage classifier produces a fixed decision or set of hits.
+applies_when: The extension validator demonstrates a constant coverage implementation.
+confirm: Follow the actual returned bin set through its branches and confirm that qualified public trace fields can affect membership.
+repair: Compute hits from the required observation and temporal guard. Exercise a legal hit and a legal non-hit with the same stimulus label and different observed evidence.
+limit: Preserve the complete coverage plan and record stimulus misses separately from demonstrated predicate defects.

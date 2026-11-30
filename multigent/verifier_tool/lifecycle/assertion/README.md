@@ -1,5 +1,11 @@
 # Assertion / Lifecycle
 
+Use `build_lifecycle_assertion_plan` to bind a resolved lifecycle policy.
+At runtime, `check_lifecycle_assertions` updates state using the sampled
+events, and `finalize_lifecycle_assertions` checks the remaining obligations.
+Find the behavior in its [component package](../components/) when changing a
+command, status, retirement, or reset rule.
+
 Code-owned checkers for reset, command acceptance, busy/active tracking,
 completion, and error behavior — the taxonomy category the top-level README
 defines as "reset/abort, legal and illegal commands, global busy state,
@@ -56,7 +62,7 @@ binding — an unbound status role is silently skipped, never invented), `_fail`
   `job_start_by_operation` / `job_complete_by_operation` carry this cycle's
   already-abstracted JOB_START / JOB_COMPLETE events for operations whose policy
   selects `control_plane_sequence` (produced by
-  `control_plane_sequence_tracker.py`, below). A JOB_START event has the same
+  `../components/control_plane_sequence/tracker.py`, below). A JOB_START event has the same
   effect as an accepted legal command (`active` set, retirement counters
   cleared); a JOB_COMPLETE event has the same effect as a final retirement
   transfer (`active` cleared; `completion_due` armed when a completion status
@@ -150,11 +156,7 @@ binding — an unbound status role is silently skipped, never invented), `_fail`
   `feature_plan["bindings"]` — the exact mapping `check_lifecycle_operations`
   consumes. **Called from**
   `../../orchestration/instrumentation.py:render_contract_generated_block` (via
-  `lifecycle_assertion_metadata`, see `generator.py` below) and directly in
-  `multigent/verifier_tool/tool_regression/unit/test_canonical_operation.py`,
-  `multigent/verifier_tool/tool_regression/integration/test_lifecycle_automation.py`,
-  `multigent/verifier_tool/tool_regression/integration/test_lifecycle_policy_pool.py`, and
-  `multigent/verifier_tool/tool_regression/unit/test_feature_plans.py`.
+  `lifecycle_assertion_metadata`, see `generator.py` below).
 - `check_lifecycle_assertions(snapshot, plan, state)` — per-cycle entry point.
   If `is_lifecycle_reset_active`, it counts reset-active output samples, runs
   `check_reset_outputs` only once more than the reset signal's
@@ -179,7 +181,7 @@ binding — an unbound status role is silently skipped, never invented), `_fail`
   itself invoked by `orchestration/runtime.py`'s per-test coverage wrapper after
   the `@cocotb.test()` body returns.
 
-## `control_plane_sequence_tracker.py`
+## `../components/control_plane_sequence/tracker.py`
 
 `advance_control_plane_sequence(snapshot, control_signals, sequence, state) ->
 (job_start_fired, job_complete_fired)` turns one sampled AXI4-Lite control-bus
@@ -206,7 +208,7 @@ lifecycle checkers use:
 
 The tracker knows nothing about accelerators or register spellings beyond the
 declared `registers` map. Its stimulus-side counterpart is
-`lifecycle/stimulus/cocotb.py::drive_control_plane_sequence`; the two consumers
+`lifecycle/components/control_plane_sequence/driver.py::drive_control_plane_sequence`; the two consumers
 must agree on the contract's action order. The ordering check between a
 successful poll and output retirement lives in `check_lifecycle_operations`
 (`completion_matches_final_output`, above), not here.

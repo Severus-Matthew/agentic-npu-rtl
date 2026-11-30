@@ -1,0 +1,8 @@
+id: check.staged_writeback_and_retirement
+domains: [operation]
+query: 'staged.{0,26}(writeback|accumul|gemm)|intermediate.{0,25}(precision|conversion)|accumulat.{0,21}feedback|qualified writeback|writeback.{0,22}done'
+source_designs: [gemm_layer, banked_20x20_bf16_gemm]
+applies_when: The operation applies intermediate conversions or feedback and writes qualified results before retirement.
+check: Run the declared stage and conversion order from accepted operands. Associate each expected result coordinate with its contract-qualified writeback and compare both address and lane payload. Check completeness before the job retires.
+stimulus: Compare a one-active-lane case and a mixed-sign multi-beat case where intermediate rounding differs from final-only rounding. Change a qualified payload or move done ahead of the final writeback in a negative trace.
+limit: Intermediate values are golden diagnostics unless directly observable. Stage order, representation, feedback and rounding come from the frozen operation.

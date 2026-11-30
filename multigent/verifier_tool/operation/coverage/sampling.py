@@ -27,6 +27,90 @@ class OperationSamplingError(ValueError):
     """Invalid static operation coverage connection metadata."""
 
 
+def render_operation_binding_guidance() -> str:
+    return '''OPERATION OBSERVATION CONNECTION EXAMPLE (WIRING ONLY)
+For every novel point that is not code-owned, put an entry in the test module's
+OPERATION_SAMPLING_BINDINGS literal LIST. An empty list does not connect your
+custom coverage function. The feature_extensions binding mapping is a different
+object and does not replace this clock-observer connection. Copy operation and
+point IDs EXACTLY from your operation_coverage entry. Example shape only:
+
+OPERATION_SAMPLING_BINDINGS = [{
+    "operation": "<exact operation name>", "point": "<exact coverpoint id>",
+    "template": "custom", "observer": "observe_operand",
+    "event": "clock",
+    "fields": {"valid": {"signal": "<declared input valid>"},
+               "ready": {"signal": "<declared input ready>"},
+               "payload": {"signal": "<declared input payload>"}}
+}]
+
+def observe_operand(values, state):
+    if values["valid"] and values["ready"]:
+        return values["payload"]
+    return None
+
+The observer is a STRING name, never a function object in the literal. The whole
+declaration is a list of records, NOT {point_id: observer_function}. No calls,
+comprehensions or mutations build this metadata. Substitute actual declared
+signals, complete framing and numeric semantics, not these placeholders. This
+simple payload observer is not a classifier for reductions/composed jobs: bind
+their needed accepted inputs/configuration/output/completion fields and track
+the actual associated job in state. Return a finite scalar observation used by
+your declared bin predicates, or None until complete; never return a planned
+case label as evidence. State is private to each point and reset at boundaries.
+It is EMPTY on the first snapshot, which can precede an asserted reset. Initialize
+every key with state.setdefault(...) before using it on any path, not only inside
+an if-reset branch. Reset may clear it again before the next observer call.
+event="clock" omits channel. event="transfer" names a declared channel and samples
+its real handshake. Use reusable templates for matching semantics; do not add
+bindings for points the tool already owns. These are existing runtime ABI rules,
+not new coverage or internal-signal requirements.
+
+If the frozen contract accepts public writes during reset, an owning custom
+clock observer may set "observe_during_reset": True and bind the reset signal
+in fields. It receives asserted-reset samples and keeps its point-local state
+into release. Its code implements the contract's initialization and release
+conditions. Other observers retain their standard reset behavior.
+
+EXECUTABLE OBSERVER CONTRACT-WITNESS CHECKS (NOT NAME MATCHING)
+For each custom point, add OPERATION_OBSERVER_TESTS in the owning test module:
+OPERATION_OBSERVER_TESTS = [{"operation": "<exact operation>",
+ "point": "<exact coverpoint id>", "factory": "observer_contract_cases"}]
+def observer_contract_cases():
+    return [{"id": "<contract boundary case>",
+      "basis": "<frozen mathematical rule and hand-derived expected class>",
+      "trace": [{"signals": {"<public pin>": 0}, "reset_active": False}],
+      "expected": [0]}]
+Use actual public signal names/raw unsigned bit patterns, including every pin
+read by the point's fields, guards and transfer event. Pack lanes exactly as the
+contract says. For stateful/composed points, construct a complete legal accepted
+input/result trace, including stalls/reset/repeated jobs when relevant. expected
+is the ordered list of non-None classifier emissions, not a coverage-hit list.
+Provide contrasting contract cases that separate nearby classifications; in
+particular choose values where two stage classifications differ. Derive expected
+classes from frozen semantics, not the observer under test, point/function names,
+or the returned actual result. Factories may import independent reference helpers
+and use Z3 for legal witnesses, but must not call the tested observer to compute
+expected. Declare literal cases instead of factory when simpler.
+The tool executes the ACTUAL bound observer through the same guards/handshake,
+width/signedness and state semantics using isolated state. A demonstrated
+expected/actual mismatch is a runtime error with the exact witness. These
+synthetic controls NEVER credit DUT coverage. Absent controls stay advisory,
+and authored expected answers are not independently proved merely by passing.
+Keep the real DUT traffic, golden comparison and coverage observations.'''
+
+
+_BINDING_REPAIR = (
+    ' Emit OPERATION_SAMPLING_BINDINGS = [{"operation": "<exact operation name>", '
+    '"point": "<exact declared coverpoint id>", "template": "custom", '
+    '"observer": "<local function name as a string>", "event": "clock", '
+    '"fields": {"<field alias>": {"signal": "<declared public signal>"}}}]. '
+    'Use one literal record for each non-code-owned point; no function objects, '
+    'comprehensions, calls or point-to-function dictionaries. Implement the named '
+    'synchronous observer(values, state) from actual bound observations.'
+)
+
+
 def _static_binding_value(
     node: ast.AST, definitions: Mapping[str, ast.AST], resolving: set[str] | None = None,
 ) -> Any:
@@ -98,10 +182,10 @@ def extract_operation_sampling_bindings(contents: list[str]) -> list[dict[str, A
                 bindings = _static_binding_value(node.value, definitions)
             except (ValueError, TypeError, SyntaxError) as exc:
                 raise OperationSamplingError(
-                    "OPERATION_SAMPLING_BINDINGS must be a statically resolvable literal list"
+                    "OPERATION_SAMPLING_BINDINGS must be a statically resolvable literal list" + _BINDING_REPAIR
                 ) from exc
             if not isinstance(bindings, list) or any(not isinstance(item, dict) for item in bindings):
-                raise OperationSamplingError("OPERATION_SAMPLING_BINDINGS must be a list of mappings")
+                raise OperationSamplingError("OPERATION_SAMPLING_BINDINGS must be a list of mappings" + _BINDING_REPAIR)
             result.extend(bindings)
     return result
 
@@ -139,10 +223,10 @@ def normalize_operation_sampling_bindings(
         bindings = _static_binding_value(node.value, definitions)
     except (ValueError, TypeError, SyntaxError) as exc:
         raise OperationSamplingError(
-            "OPERATION_SAMPLING_BINDINGS must be statically resolvable"
+            "OPERATION_SAMPLING_BINDINGS must be statically resolvable" + _BINDING_REPAIR
         ) from exc
     if not isinstance(bindings, list) or any(not isinstance(item, dict) for item in bindings):
-        raise OperationSamplingError("OPERATION_SAMPLING_BINDINGS must be a list of mappings")
+        raise OperationSamplingError("OPERATION_SAMPLING_BINDINGS must be a list of mappings" + _BINDING_REPAIR)
     if code_owned_ids:
         from multigent.verifier_tool.operation.coverage.plan import (
             canonical_operation_obligation_id,
@@ -345,7 +429,8 @@ def _check_unsigned_encoding(field: Mapping[str, Any], maximum: int) -> None:
 
 def _compile(raw: Mapping[str, Any], architecture: Mapping[str, Any], interface: Mapping[str, Any]) -> tuple[dict, list]:
     allowed = {"operation", "point", "template", "event", "channel", "fields", "dimension",
-               "data_type", "legal_values", "tile_parameters", "operand_types", "result_type", "guards", "observer", "field_types"}
+               "data_type", "legal_values", "tile_parameters", "operand_types", "result_type",
+               "guards", "observer", "field_types", "observe_during_reset"}
     if set(raw) - allowed:
         raise OperationSamplingError(f"Unknown sampling binding keys: {sorted(set(raw) - allowed)}")
     name = raw.get("template")
@@ -387,6 +472,16 @@ def _compile(raw: Mapping[str, Any], architecture: Mapping[str, Any], interface:
     if not dynamic_fields and set(fields_raw) != set(required):
         raise OperationSamplingError(f"Template {name} needs fields {required}")
     fields = {key: _field(value, interface) for key, value in fields_raw.items()}
+    observe_during_reset = raw.get("observe_during_reset", False)
+    if type(observe_during_reset) is not bool:
+        raise OperationSamplingError("observe_during_reset must be a Boolean")
+    if observe_during_reset and (
+        name != "custom" or event != "clock"
+        or not any(field["signal"] == interface.get("reset") for field in fields.values())
+    ):
+        raise OperationSamplingError(
+            "observe_during_reset requires a custom clock observer with the declared reset signal bound"
+        )
     guards = []
     guards_raw = raw.get("guards", [])
     if not isinstance(guards_raw, list):
@@ -408,6 +503,8 @@ def _compile(raw: Mapping[str, Any], architecture: Mapping[str, Any], interface:
         if not isinstance(observer, str) or not observer.isidentifier():
             raise OperationSamplingError("custom observer must name a local function")
         config["observer"] = observer
+        if observe_during_reset:
+            config["observe_during_reset"] = True
         types = raw.get("field_types", {})
         if not isinstance(types, Mapping) or set(types) - set(fields):
             raise OperationSamplingError("field_types must map declared observation fields to contract data types")
@@ -533,7 +630,7 @@ class OperationSamplingMonitor:
         missing = [item["id"] for item in plan.get("obligations", [])
                    if item.get("template") == "operation_coverpoint" and not item.get("bindings", {}).get("sampling")]
         if missing:
-            raise OperationSamplingError(f"Missing operation sampling bindings: {sorted(missing)}; add reusable templates or custom observers")
+            raise OperationSamplingError(f"Missing operation sampling bindings: {sorted(missing)}; add reusable templates or custom observers" + _BINDING_REPAIR)
         self.points = {item["id"]: item for item in plan.get("obligations", [])
                        if item.get("bindings", {}).get("sampling")}
         self.read_signal, self.read_width = read_signal, read_width
@@ -541,9 +638,16 @@ class OperationSamplingMonitor:
         self.last_values: dict[str, Any] = {}
         self.observers: dict[str, Callable] = {}
         self.states: dict[str, dict[str, Any]] = {}
+        self.behavior_validation: dict[str, dict[str, Any]] = {}
 
-    def reset(self) -> None:
-        self.states.clear()
+    def reset(self, *, preserve_reset_observers: bool = False) -> None:
+        if preserve_reset_observers:
+            self.states = {
+                identity: state for identity, state in self.states.items()
+                if self.points[identity]["bindings"]["sampling"].get("observe_during_reset")
+            }
+        else:
+            self.states.clear()
 
     def bind_observers(self, module_globals: Mapping[str, Any]) -> None:
         """Automatically activate only custom points owned by this test module."""
@@ -564,6 +668,9 @@ class OperationSamplingMonitor:
             if not callable(observer):
                 raise OperationSamplingError(f"Custom observer {name!r} is missing from test module")
             self.observers[identity] = observer
+        from .observer_checks import check_observer_contract_cases
+        self.behavior_validation = check_observer_contract_cases(
+            self.points, self.observers, module_globals)
 
     def _read(self, dut: Any, field: Mapping[str, Any], dtype: Mapping[str, Any] | None = None) -> int:
         actual_width = self.read_width(dut, field["signal"], field.get("declared_width") or 0)
@@ -586,10 +693,11 @@ class OperationSamplingMonitor:
         completed_stalls: Mapping[tuple[str, str], int],
     ) -> None:
         if reset_active:
-            self.reset()
-            return
+            self.reset(preserve_reset_observers=True)
         for identity, point in self.points.items():
             config = point["bindings"]["sampling"]
+            if reset_active and not config.get("observe_during_reset"):
+                continue
             if config["template"] == "canonical_job":
                 continue
             if any(self._read(dut, item["field"]) != item["equals"] for item in config["guards"]):
@@ -614,7 +722,10 @@ class OperationSamplingMonitor:
                 try:
                     value = self.observers[identity](values, self.states.setdefault(identity, {}))
                 except Exception as exc:
-                    raise OperationSamplingError(f"Custom observer {config['observer']!r} failed: {type(exc).__name__}: {exc}") from exc
+                    hint = ('; use only declared values keys and initialize per-point state '
+                            'before its first use, including snapshots before any observed reset'
+                            if isinstance(exc, KeyError) else '')
+                    raise OperationSamplingError(f"Custom observer {config['observer']!r} failed: {type(exc).__name__}: {exc}{hint}") from exc
                 if value is None:
                     continue
                 if type(value) not in {str, int, float, bool} or isinstance(value, float) and not math.isfinite(value):
@@ -649,5 +760,8 @@ class OperationSamplingMonitor:
                  "template": point["bindings"]["sampling"]["template"],
                  "field_binding_origin": point["bindings"]["sampling"].get(
                      "field_binding_origin", "verifier_declared"),
+                 "behavior_validation": self.behavior_validation.get(identity, {
+                     "status": "CODE_OWNED" if point["bindings"]["sampling"]["template"] != "custom" else "NOT_CHECKED",
+                     "semantic_qualification": "NOT_ESTABLISHED"}),
                  "samples": self.counts.get(identity, 0), "last_value": self.last_values.get(identity)}
                 for identity, point in sorted(self.points.items())]

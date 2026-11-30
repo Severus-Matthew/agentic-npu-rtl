@@ -1,0 +1,11 @@
+api: multigent.verifier_tool.OperationSolverDAG
+source_match: runtime_diagnostic
+exception_type: SolverDAGError
+detail_pattern: >-
+  DAG references an undeclared input/auxiliary symbol .+\. Declare real operands in inputs and connect derived stages as expressions; do not turn an intermediate into an unconstrained DUT operand\.
+source_designs: [mase_rmsnorm, mase_rmsnorm_flat, rms_norm_2d]
+symptom: An exact solver DAG contains a fresh symbolic variable for a mathematical intermediate.
+applies_when: The SDK reports an undeclared symbol and the frozen arithmetic computes that symbol from accepted operands.
+confirm: Follow the symbol into both the named stages and target predicates. Check the legal operand range, then derive the stage from earlier expressions in the required order.
+repair: Build each intermediate as a Z3 expression of the actual DUT inputs and preceding stages. Use bounded piecewise expressions for shifts or mode choices whose ranges are known. Check the concrete target independently and exercise legal inputs at the affected arithmetic boundary.
+limit: The exact model's variables represent actual DUT operands. Report a model-scope limitation if the available expressions cannot represent the full contract.

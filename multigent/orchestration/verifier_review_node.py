@@ -8,7 +8,7 @@ from typing import Any
 
 from multigent.agents.base import AgentRuntimeError
 from multigent.agents.verifier import VerifierAgent
-from multigent.intake.request_builder import WORKSPACE_ROOT, build_verification_context
+from multigent.intake.request_builder import WORKSPACE_ROOT, build_verification_context, refresh_verification_context
 from multigent.tools.vivado import write_json
 from multigent.verifier_tool import review_verifier_artifacts
 
@@ -29,8 +29,7 @@ def make_verifier_review_node(agent: Any | None = None, *, validator=review_veri
         if state.get("verifier_status") != "VERIFICATION_READY" or not isinstance(candidate, Mapping):
             raise AgentRuntimeError("Verifier review needs a validated VERIFICATION_READY candidate")
         # Rebuild only frozen external inputs; never forward repair/simulation evidence.
-        context = build_verification_context(user_request=state["user_request"],
-                                             architecture_dir=Path(state.get("architecture_dir", WORKSPACE_ROOT / "architecture")))
+        context = refresh_verification_context(state, context_factory=build_verification_context)
         for field, owner in (("test_files", "tests"), ("reference_files", "reference")):
             for item in candidate[field]:
                 name = VerifierAgent._safe_python_filename(item['path'], owned_root=owner)

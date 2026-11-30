@@ -1,0 +1,14 @@
+schema_version: 1
+components:
+  - id: operation.kv_cache.sequential_append
+    component_type: golden_operation
+    abi: append_kv_cache_v1
+    entrypoint: multigent.verifier_tool.operation.components.append_kv_cache:AppendKVCache
+    domains: [operation]
+    execution_owner: verifier_extension
+    description: Model bounded, sequential token append with explicit previous and next K/V state.
+    capabilities: [sequential_kv_append, kv_prefix_readback]
+    match_terms: [append-only key value cache, sequential kv append, committed token prefix]
+    limitations:
+      - A legal append stores one K/V pair at the previous length. Full cache, overwrites, eviction, paging and physical DUT observation require their own contract or implementation.
+    auto_reuse: false

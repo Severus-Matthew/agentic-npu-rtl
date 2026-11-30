@@ -1,0 +1,9 @@
+id: check.independent_observer_witness
+evidence: checker_counterexample
+domains: [operation]
+query: 'observer contract mismatch|synthetic observer (?:witness|fixture).{0,30}(?:expected|emission|classification)'
+source_designs: [mase_rmsnorm_flat, mase_rmsnorm, rms_norm_2d]
+applies_when: A synthetic observer control emits a different value or event count from its fixture expectation.
+check: Derive the expected event boundary and emitted value from the frozen contract and the actual fixture trace. Correct an expectation only when that independent derivation disproves it. Repair the observer when its output disagrees with the independently derived expectation.
+stimulus: Check a partial transfer window and a complete legal window. For multiple classifiers derive each expected value separately, and retain branch-specific controls when their outputs diverge.
+limit: Preserve the contract and negative controls. Synthetic witnesses validate observer behavior and supply no DUT coverage.

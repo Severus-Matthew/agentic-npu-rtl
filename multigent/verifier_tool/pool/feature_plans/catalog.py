@@ -8,6 +8,9 @@ from typing import Any, Mapping
 
 import yaml
 
+from ...operation.catalog_sources import resolve_families
+from ...protocol.catalog_sources import load_protocol_fragment
+
 
 FEATURE_PLAN_DIR = Path(__file__).parent
 PROTOCOL_FEATURES_PATH = FEATURE_PLAN_DIR / "protocol_features.yaml"
@@ -124,7 +127,18 @@ def _validate_references(
 
 @lru_cache(maxsize=1)
 def load_protocol_feature_catalog() -> dict[str, Any]:
+    from ...protocol.components.axi4_stream.packet_length import packet_length_bins
+
     raw = _load(PROTOCOL_FEATURES_PATH)
+    features = _mapping(raw.get("features"), "features")
+    for filename in raw.pop("feature_sources", []):
+        fragment = load_protocol_fragment(filename)
+        duplicates = features.keys() & fragment.keys()
+        if duplicates:
+            raise ValueError(f"Duplicate protocol features in {filename}: {sorted(duplicates)}")
+        features.update(fragment)
+    raw["features"] = features
+    raw["features"]["axis_packet_length"]["coverage"] = {"bins": packet_length_bins()}
     features = _with_defaults(raw, "features", require_match=True)
     for name, spec in features.items():
         if not spec["coverage"].get("bins"):
@@ -150,6 +164,21 @@ def load_protocol_feature_catalog() -> dict[str, Any]:
 @lru_cache(maxsize=1)
 def load_lifecycle_feature_catalog() -> dict[str, Any]:
     raw = _load(LIFECYCLE_FEATURES_PATH)
+    lifecycle_root = FEATURE_PLAN_DIR.parents[1] / "lifecycle"
+    fragments = {}
+    for section in ("features", "operation_features", "operation_coverage"):
+        entries = _mapping(raw.get(section), section)
+        for name, spec in entries.items():
+            if not isinstance(spec, Mapping) or set(spec) != {"include"}:
+                continue
+            path = (lifecycle_root / str(spec["include"])).resolve()
+            if not path.is_relative_to(lifecycle_root / "components") or path.suffix != ".yaml":
+                raise ValueError(f"Invalid lifecycle feature component path {spec['include']!r}")
+            if path not in fragments:
+                fragments[path] = _mapping(yaml.safe_load(path.read_text(encoding="utf-8")), path.name)
+            features = _mapping(fragments[path].get(section), f"{path.name}.{section}")
+            entries[name] = _mapping(features.get(name), f"{path.name}.{section}.{name}")
+        raw[section] = entries
     features = _with_defaults(raw, "features", require_match=True)
     operation_features = _with_defaults(
         raw, "operation_features", require_match=False
@@ -254,6 +283,12 @@ def load_operation_feature_catalog() -> dict[str, Any]:
         raise ValueError("operation feature coverage must use the canonical classifier")
     if not isinstance(raw.get("families"), Mapping):
         raise ValueError("operation feature catalog needs families")
+    raw["families"] = resolve_families(raw["families"])
+    from ...operation.components.matmul.coverage import populate_starter_bins
+    from ..operation_metadata.structured import primitive_feature_families
+
+    populate_starter_bins(raw["families"]["matrix_multiply"])
+    raw["families"].update(primitive_feature_families())
     for family in raw["families"].values():
         operation_optional_concepts(_mapping(family, "operation family"))
     return raw

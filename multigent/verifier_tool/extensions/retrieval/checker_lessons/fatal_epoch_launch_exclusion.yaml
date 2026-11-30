@@ -1,0 +1,9 @@
+id: check.fatal_epoch_launch_exclusion
+evidence: checker_counterexample
+domains: [lifecycle]
+query: 'fatal.{0,23}(launch|start|recovery)|ghost launch|lockout.{0,24}(command|launch|start)|post.fatal|delayed.{0,23}launch'
+source_designs: [aes_control_flat, aes_manual_automatic_control]
+applies_when: A fatal condition prohibits new work until a declared recovery event.
+check: Begin the prohibition at observed fatal entry and watch each required sample through the recovery boundary. Include delayed public launch or acceptance events after a restart attempt and verify valid work resumes only in a later legal epoch.
+stimulus: Attempt restart while locked and observe through the contract launch window. Compare the valid quiet trace with a trace in which an illegal launch occurs one or more samples after the attempt.
+limit: Fault entry, allowed in-flight completions, recovery and observation latency follow the contract.

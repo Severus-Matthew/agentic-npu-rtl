@@ -1,0 +1,8 @@
+id: check.packet_fragment_cardinality
+domains: [protocol]
+query: 'packet.{0,24}fragment|fragment.{0,21}(count|cardinal|order)|stream.{0,18}(resize|downsiz)|zero.keep|tkeep.{0,18}tlast'
+source_designs: [stream_down_flat, axis_64_to_16_downsizer]
+applies_when: The contract converts an accepted input packet into an ordered sequence of output fragments.
+check: Derive expected fragment count, order, data, byte qualifiers, and terminal marker from accepted input words. Compare each accepted output with its expected fragment and check for missing or extra fragments at the packet boundary.
+stimulus: Use distinctive bytes in each input lane and test both full and partial qualifiers, including a zero-qualified slice when legal. Drop a middle fragment or move the terminal marker in a negative trace.
+limit: Apply the contract rule for suppressing empty slices or emitting an empty terminal fragment. A presented but stalled output is still pending.

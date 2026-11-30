@@ -1,0 +1,14 @@
+api: multigent.verifier_tool.record_stimulus
+source_match: validation
+detail_pattern: >-
+  _contract_record_checked_stimulus (?:expected/observed are identical literal values|observed values alias the expected values instead of a DUT observation)
+source_designs: []
+symptom: Expected values are copied into the recorded observed result.
+applies_when: The checked-stimulus validator finds identical literals or a source-level alias between expected and observed values.
+confirm: Trace expected and observed arguments back to their assignments. Verify that the observed argument comes from an accepted or otherwise qualified DUT observation.
+repair: >-
+  Compute expected output independently from accepted inputs. Capture and
+  decode the actual output at its contract-defined event and pass that
+  independent result as observed. Change only the observed payload in a
+  negative control and require the check to fail.
+limit: Equal values are valid when they come from independent expected and observed paths.

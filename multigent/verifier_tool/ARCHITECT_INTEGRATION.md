@@ -1,5 +1,10 @@
 # Architect-side: what to require, and what `verifier_tool` provides
 
+Start with the architectural behavior of the DUT. Bind its real ports and
+logical operands, declare numerical formats and job boundaries, and use an
+extension request for semantics that need a contract-local implementation.
+The [integration guide](GUIDE.md) shows how these declarations become checks.
+
 This document is about the part of `verifier_tool` a contract producer
 (currently `multigent/agents/architect.py`) works with. It says what the producer
 must be required to state in a contract for the tool to work, what the tool
@@ -283,30 +288,17 @@ inside extension prose or replace it with a same-cycle assertion. Only facts the
 relation cannot express—such as payload transformation or keyed data identity—
 remain in a narrowly scoped protocol extension.
 
-## Known gaps between the tool and the current Architect schema/prompt
+## Binding and schema details
 
-- `validate_standard_protocol_bindings` is not called from
-  `_validate_contract_references`; tag errors surface when something calls
-  `compile_standard_protocol_plan` (or the preflight's `standard_protocol_bindings`
-  check). `render_standard_protocol_metadata_format` is not rendered into the
-  prompt.
-- The effective Architect response schema exposes `lifecycle_policy`, optional
-  `interface_contract.protocol_semantics`, optional
-  `interface_contract.protocol_event_relations`, and the optional
-  `operations[].lifecycle_control_plane_sequence` property, but has no
-  `reset_settle_cycles` signal property and no native `protocol_group` /
-  `protocol_channel` / `protocol_field` properties. The metadata compiler honors
-  `reset_settle_cycles` when present in a hand-authored contract, and promotes the
-  protocol tags. The provider call sends the schema with `strict: true`; the new
-  property uses the same constructs the schema already contains (`anyOf`, an object
-  map, optional properties) and no `oneOf`, but acceptance by a live provider has not
-  been exercised here (no API call was made).
-- The prompt prose in `_build_architecture_task` still describes `serialization` as
-  `kind` / `index_order` / `description` with `llm_extension` for unsupported
-  packing, while the live-rendered schema also offers `packed_encoding`. The static
-  `architect_metadata_format.yaml` text likewise predates it
-  (`kinds: [dense_tensor, scalar, llm_extension]`); it does now describe the
-  control-plane declaration and renders its schema.
+The metadata renderer includes the lifecycle choices, the control-plane
+sequence schema, the arithmetic schema, and the serialization schema.
+Use the composed schema for the structured response and the renderer for
+model-facing descriptions.
+
+Standard protocol groups bind through `protocol_group=`,
+`protocol_channel=`, and `protocol_field=` tags. The compiled mapping
+carries the native fields. Validate the group on the actual interface with
+`validate_standard_protocol_bindings` or the combined contract preflight.
 
 ## Watch-outs
 

@@ -1,5 +1,22 @@
 # Coverage: protocol domain
 
+Use `build_interface_coverage_plan` to instantiate obligations from the
+frozen interface. At runtime the monitor evaluates those obligations using
+captured handshakes, field values, and completion events. Add a new protocol
+bin to the owning [profile component](../components/) and bind its applicability
+to the interface.
+
+An AXI4-Stream contract may declare the positive integer capability
+`packet_length_multiple` (including via the existing
+`protocol_capability.packet_length_multiple=N` metadata tag). It constrains
+accepted transfers in each complete packet. The planner checks the packet-length
+partitions with Z3 under `beats >= 1` and `beats % N == 0`. Only an UNSAT partition
+becomes nonrequired and `inapplicable`, with its proof retained; the bin is not
+deleted. Undeclared constraints leave existing obligations unchanged. Invalid
+values are rejected; an unknown solver result never removes a requirement.
+Reset-aborted fragments do not count as complete packets. This declaration must
+come from the design contract, not from unhit coverage or generated stimulus.
+
 This folder instantiates and samples deterministic coverage obligations for the
 **protocol** domain: generic ready/valid channel handshaking, stall stability,
 address alignment, and standardized AXI4/AXI4-Lite/AXI4-Stream bus rules. It is
@@ -44,10 +61,7 @@ re-exports — no divergence here.
 `multigent.verifier_tool.protocol.coverage` or
 `multigent.verifier_tool.protocol.coverage.runtime` directly. In practice the
 only production caller is `orchestration/runtime.py` (`InterfaceCoverageTracker.__init__`
-constructs one `ProtocolCoverageMonitor(self.plan)`); the only other consumer is
-`multigent/verifier_tool/tool_regression/integration/test_standard_axi_protocols.py`, which imports
-`ProtocolCoverageMonitor` directly from `multigent.verifier_tool.protocol.coverage.runtime`
-to unit-test AXI bin classification without a full `InterfaceCoverageTracker`.
+constructs one `ProtocolCoverageMonitor(self.plan)`).
 
 ## `plan.py`
 
@@ -134,11 +148,9 @@ proof of the legal memory window for an arbitrary contract.
 Called by: `multigent/agents/verifier.py` (persists `interface_coverage_plan.yaml`
 and gates `VERIFICATION_READY`), `multigent/orchestration/verification_tools_node.py`
 and `multigent/orchestration/artifacts.py` (build the coverage plan handed to
-`run_cocotb_regression`), `multigent/scripts/build_taxonomy_release.py` (release
-gate), `multigent/verifier_tool/protocol/stimulus/stimulus_generator.py`, and
+`run_cocotb_regression`), `multigent/verifier_tool/protocol/stimulus/stimulus_generator.py`, and
 `operation/coverage/plan.py:merge_coverage_plans` (as the `interface_plan`
-half of the merge). Also called directly (bypassing the facade) by several
-`multigent/verifier_tool/tool_regression/` tests.
+half of the merge).
 
 ### `feature_plan` / `compiled_coverage` fields
 
@@ -150,8 +162,7 @@ the results at `plan["feature_plan"]` / `plan["compiled_coverage"]`. Reading
 obligations already built above** into the shared cross-domain Feature Plan
 record shape (`bindings`/`assertion`/`coverage`/`stimulus`) rather than
 re-deriving bins independently — it iterates `interface_plan.get("obligations",
-[])` and wraps each one via `feature_record(...)`. These two fields are
-currently read only by `multigent/verifier_tool/tool_regression/unit/test_feature_plans.py`; neither
+[])` and wraps each one via `feature_record(...)`. Neither
 `InterfaceCoverageTracker`, `ProtocolCoverageMonitor`, nor
 `manifest.py:compile_verification_manifest` ever reads `plan["feature_plan"]` or
 `plan["compiled_coverage"]` — both only read `plan["obligations"]` directly. If
@@ -165,8 +176,7 @@ Feature Plan schema itself.
 Because `load_interface_coverage_templates()` merges lifecycle's signal/channel
 templates in, this file — not `lifecycle/coverage/plan.py` — is what actually
 instantiates five lifecycle-owned obligations. Their *sampling*, however, is
-split between here and `lifecycle/coverage/runtime.py`; see the full table in
-[`../README.md`](../README.md#obligation-templates-instantiated-vs-sampled).
+split between the shared tracker and `lifecycle/coverage/runtime.py`.
 
 | template | instantiated by (this file) | sampled by |
 | --- | --- | --- |

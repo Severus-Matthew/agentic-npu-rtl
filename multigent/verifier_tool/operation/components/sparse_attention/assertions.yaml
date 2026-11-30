@@ -1,0 +1,34 @@
+external_invariants: [sparse.empty_row_zero, sparse.zero_value_column, sparse.equal_value_columns]
+feature_checks:
+  stage_handoffs: [each declared stage consumes the previous stage output without recomputing QK or silently changing bypassed scale and normalization values]
+required_properties:
+  oracle_equivalence:
+    applies_when: always
+    check: Every transferred logical result element equals the independent masked sparse-attention oracle using the exact contract-declared reduction and conversion rules.
+  accepted_input_accounting:
+    applies_when: always
+    check: Count accepted Q, K, V, and mask elements independently; every accepted job consumes exactly its declared tensors with no loss, duplication, or cross-job mixing.
+  binary_mask_legality:
+    applies_when: always
+    check: Every mask element is either zero or one as required by binary_keep semantics.
+  masked_key_isolation:
+    applies_when: always
+    check: A key/value position whose mask entry is zero contributes exactly zero to that query row, even when its score or value is nonzero.
+  composed_stage_equivalence:
+    applies_when: always
+    check: The end-to-end result is produced by the declared QK, scale, mask, normalization, and value-stage composition, with every adjacent handoff matching its producer and consumer contracts.
+  empty_row_zero_result:
+    applies_when: a query row has no enabled key positions
+    check: Every result element for that query row is zero before the declared result conversion.
+  exact_result_accounting:
+    applies_when: always
+    check: Each accepted legal job produces exactly Q times DV logical results, with no missing or extra output.
+  result_coordinate_order:
+    applies_when: always
+    check: Each output is associated with the correct query/value coordinate and appears in the contract-defined order.
+  completion_association:
+    applies_when: completion or done status exists
+    check: Completion occurs once per accepted checked job and never substitutes for missing result transfers.
+  reset_abort_no_ghost_result:
+    applies_when: reset can interrupt work
+    check: Reset follows the contract and no partial pre-reset attention job leaks into a later result.

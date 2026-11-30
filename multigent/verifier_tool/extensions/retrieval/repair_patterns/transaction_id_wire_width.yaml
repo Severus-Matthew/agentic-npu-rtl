@@ -1,0 +1,15 @@
+api: multigent.verifier_tool.drive_protocol_transfers
+source_match: runtime_diagnostic
+exception_type: ValueError
+detail_pattern: >-
+  Int value \(-?\d+\) out of range for assignment of [1-9]\d*-bit signal \('[A-Za-z0-9_]*(?:req_id|txn_id|transaction_id|arid|awid|rsp_id)'\)
+source_designs: [hmac_flat_wrapper, hmac]
+symptom: A generated transaction ID does not fit the frozen hardware field width when the driver assigns it.
+applies_when: The simulator rejects assignment to the mapped transaction-ID signal and identifies its width and offending value.
+confirm: Compare the logical test ID with the frozen wire width and inspect how many requests may be outstanding concurrently. Trace the generated ID through the driver's logical field binding.
+repair: >-
+  Allocate an ID inside the wire range and match responses against the accepted wire ID.
+  A sequential helper may reuse the same wire ID after response retirement.
+  For concurrent traffic, reserve distinct live IDs and release them only on the
+  contract-defined completion or cancellation.
+limit: Preserve strict range checking at the driver boundary, and preserve independent response association, payload, and ordering checks.

@@ -1,5 +1,10 @@
 # Contract review: what to require, and what `verifier_tool` provides
 
+Pass the parsed architecture and interface contracts to the [preflight](contract_review/preflight.py).
+Optionally include the module manifest and acceptance criteria. Read blocking
+findings separately from capability notes and the resolved reuse plan.
+The report can guide contract revision or Verifier work before a simulator runs.
+
 This document is about the parts of `verifier_tool` that examine a frozen
 contract (`architecture_contract`, `interface_contract`, `module_manifest`,
 `acceptance_criteria`) without simulating anything. It says what a component
@@ -159,9 +164,6 @@ Verified by running it, not only by reading it:
   validators. With `False`, an operation that has not declared the field is not an
   error; the facade never passes `previous_architecture`, so it does not check
   that a previously declared field was kept.
-- Today only
-  [`multigent/verifier_tool/tool_regression/integration/test_tag_pool_and_contract_preflight.py`](tool_regression/integration/test_tag_pool_and_contract_preflight.py)
-  and `benchmark/frozen_contract_qualification.py` call the facade.
 
 ## `resolve_extension_reuse`
 

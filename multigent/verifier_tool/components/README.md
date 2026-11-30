@@ -1,7 +1,108 @@
 # Reusable component registry
 
+To locate an implementation, first identify its domain and capability.
+The [catalog files](catalog/) map component IDs to callables and declare ABI,
+bindings, ownership, and supported behavior. The [resolver](resolver.py)
+distinguishes executable reuse from references that can guide extension work.
+The [operation](../operation/README.md), [protocol](../protocol/README.md), and
+[lifecycle](../lifecycle/README.md) maps show the source owners.
+
 This package separates **what the DUT contract means** from **which verifier
 implementation can execute that meaning**.
+
+## Executable contract-local composition
+
+An unsupported component is not an all-or-nothing testbench failure. The LLM
+implements only the missing role in a generated reference helper, imports it
+into the owning test module, and declares literal wiring:
+
+```python
+from reference.custom_source import drive_custom
+from multigent.verifier_tool import get_component_registry
+
+VERIFIER_COMPONENTS = [{
+    "id": "local.custom_source", "component_type": "protocol_source_driver",
+    "abi": "contract_component_v1", "symbol": "drive_custom",
+    "dependencies": {"pack": "serialization.adapter.dense_tensor_pack"},
+}]
+# Inside a @contract_coverage test:
+# await get_component_registry().call("local.custom_source", context={...})
+# drive_custom(context, components) uses components["pack"](values=..., binding=...).
+```
+
+All component types in `interfaces.py` can be registered: drivers, memory,
+adapters, monitors, checks, coverage, golden, stimulus, formula and solver.
+Existing ABIs retain their signatures; `contract_component_v1(context,
+components)` is the general fallback invocation shape. Dependencies are callable
+handles to retained builtins or other local components. Functions may be async;
+classes return caller-owned instances. Cycles, duplicate ids, missing symbols
+and invalid call signatures fail explicitly. Registration does not promote a
+component into the shared catalog or establish execution/correctness.
+
+If a selected builtin is insufficient, a local declaration can name exactly one
+`replaces` id of the same component type and a concrete `reason`. That replaces
+only the local role, not other required reuse, and is not credited as execution
+of the original builtin. A generated implementation must still run and satisfy
+all mathematical/protocol/coverage obligations. Pipeline monitors/checkers
+cannot be replaced. The reason is a review claim, not a proof of insufficiency.
+
+`@contract_coverage` binds the real registry before test work and clears local
+state between tests. `component_execution` reports declarations and actual
+call/return/failure events; declaring an unused dependency is not execution.
+Pipeline-owned monitors/checks remain installed and cannot be replaced through
+this API. Pure math/solver helpers explicitly marked `dependency_callable` may
+be reused as libraries even when the automatic pipeline uses them too.
+
+Memory adapters are composable with the existing drivers, not just callable in
+isolation. `execute_axi4_memory_job`, `execute_axi_lite_memory_job`, and
+`execute_custom_mmio_read_job` accept `adapter=<already preloaded instance>`;
+the custom-MMIO writer already accepts `memory=<instance>`. AXI4-Lite accepts
+explicit `bases`. Custom instances implement the driver's ordinary memory,
+address mapping and output-decode interface. Optional `word_count(binding,
+dimensions)` supplies physical lengths for noncanonical encodings. Default
+behavior is unchanged, and a supplied adapter is not repacked. A memory model
+with synchronous `read(address, length)` and `write(address, data)` can be used
+as `OperationMemoryAdapter(memory=store)`.
+
+### Observation adapters and the central ledger
+
+Use a local `operation_observation_adapter_v1` with synchronous signature
+`(observations, binding, dimensions)` for unsupported capture/layout. Bind exact
+objects in the owning test module:
+
+```python
+OPERATION_IO_ADAPTERS = [{
+    "operation": "exact_operation", "data_object": "exact_object",
+    "component": "local.decode_native",
+}]
+```
+
+The code-owned monitor, not a caller-supplied trace, feeds immutable public
+snapshots including clock, sequence and reset epoch. RAM writes observed during
+arithmetic reset are retained. The decoder returns `values` and ordered
+`sample_indices`; it receives no planned/golden values or DUT/tracker handle.
+Logical count/type, actual-versus-supplied inputs/outputs, frozen numeric policy
+and existing lifecycle checks still apply. The ordinary checked-stimulus
+recorder automatically combines these results with builtin capture for every
+unchanged object. Ledger receipts retain source samples and component ids.
+
+Rows and nested `signals` are immutable `Mapping` objects, not necessarily
+`dict`; histories are tuples. Use normal indexing/`get` or `collections.abc.Mapping`
+checks. Derive native readback address/latency/phase from the public control
+timeline, never by searching output values for a golden-matching rotation.
+If the contract supplies no public identity relation, report the observation gap.
+Channel payloads without both valid and ready roles are not presumed to have
+ready/valid pre-edge transfer semantics.
+
+Consumption is per object and per test. New outputs cannot reuse a prior
+checked job's samples. Explicit `retain_inputs=True` supports contract-persistent
+input memory, not stale output reuse. Known supported capture stays code-owned;
+noncanonical ordering, packed layouts without an inverse or unsupported
+transports can use this local path without rewriting the contract.
+
+Receipts prove which observations were provided, **not that arbitrary decoder
+semantics are correct**. Unsupported implementation is an LLM task; missing
+physical row/job identity or unspecified math remains an explicit contract gap.
 
 ## Ownership boundary
 
@@ -26,7 +127,8 @@ Automatic reuse is divided by execution ownership:
 - `required_reuse_component_ids` are called explicitly by a reachable generated
   test/helper and must appear in `reuse.helpers`;
 - `pipeline_managed_reuse_component_ids` are already installed by the
-  contract-generated block and must not be instantiated again by the LLM.
+  contract-generated block and must not be instantiated again as extra monitors
+  or credited checks. Pure `dependency_callable` library use is separate.
 
 Every selected or retrieved entry includes a generated `call_contract` containing
 the normative import, inspected Python signature, required ABI parameters, and
@@ -165,7 +267,7 @@ When a new implementation conforms to an existing ABI:
 
 1. implement and test the callable;
 2. add one catalog entry with exact compatibility requirements;
-3. run `tool_regression/unit/test_component_registry.py`.
+3. verify exact-match selection and rejection of incompatible contracts.
 
 No resolver branch or prompt edit is required. Core resolver code changes only
 when the component needs a genuinely new invocation ABI or new compatibility

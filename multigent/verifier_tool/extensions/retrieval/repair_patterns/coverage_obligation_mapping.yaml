@@ -1,0 +1,13 @@
+api: multigent.verifier_tool.contract_coverage
+source_match: validation
+detail_pattern: '\bVerifier coverage-obligation mapping does not match the deterministic plan; missing='
+source_designs: []
+symptom: The authored coverage declarations and resolved plan contain different obligation IDs.
+applies_when: The verifier artifact validator reports a missing or unknown obligation ID.
+confirm: Compare the missing and unknown lists with the plan, test artifact coverage obligations, and the module declaration.
+repair: >-
+  Reconcile the artifact's coverage_obligations, module COVERAGE_OBLIGATIONS,
+  and matching stimulus intent and record targets with the active plan.
+  Preserve the executable checks for still-required behavior. Revalidate the
+  artifact and run the test that owns the changed obligations.
+limit: Metadata alignment alone does not implement a checker or establish runtime coverage.

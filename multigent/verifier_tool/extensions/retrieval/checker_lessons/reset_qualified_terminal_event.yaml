@@ -1,0 +1,9 @@
+id: check.reset_qualified_terminal_event
+evidence: checker_counterexample
+domains: [lifecycle]
+query: 'stale.{0,20}(done|terminal)|terminal.{0,25}(reset epoch|fresh)|reset.{0,25}(qualified|qualified completion)'
+source_designs: [opentitan_rom_controller_boot_check, rom_ctrl_fsm, rom_ctrl_fsm_flat_wrapper]
+applies_when: A terminal output can still be visible from a prior operation when observation for a new reset-delimited scenario begins.
+check: Establish an observed reset and release before associating terminal status with the new scenario. Identify the failure and recovery epochs by their actual trigger and outcome.
+stimulus: Begin capture while an earlier job's Done is still asserted. Compare that stale sample with the new Done after reset and a legal completion. In a separate trace interrupt the new job before it completes.
+limit: Keep pre-reset samples for checking output persistence and reset behavior. They belong to their original epoch.

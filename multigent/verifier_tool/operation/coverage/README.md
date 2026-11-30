@@ -1,5 +1,11 @@
 # Coverage: operation domain
 
+An operation coverage point needs a stable ID, a predicate, and a source of
+observed values. Start with the [operation component](../README.md) that
+owns the operand or result. [The plan](plan.py) resolves applicability and
+sampling bindings. A checked canonical job or a compiled DUT observer then
+provides values for the predicate.
+
 This folder validates, instantiates, and samples functional/data coverage for
 the **operation** domain — arithmetic and data-object correctness (code-owned
 integer GEMM and restricted integer sparse attention, or Verifier-authored
@@ -11,6 +17,34 @@ an Architect contract into canonical
 arithmetic/I-O metadata (`architect_metadata.py`, `canonical.py`); *this*
 folder consumes that metadata to build and sample coverage obligations. See
 [`../../README.md`](../../README.md) for the full disambiguation.
+
+## Behavioral observer controls
+
+`OPERATION_OBSERVER_TESTS` optionally binds a custom point to concrete witnesses
+derived from the frozen contract, not to an expected function/field spelling:
+
+```python
+OPERATION_OBSERVER_TESTS = [{
+    "operation": "exact_operation", "point": "exact_point", "factory": "make_cases",
+}]
+def make_cases():
+    return [{"id": "boundary", "basis": "Explain the frozen mathematical rule",
+             "trace": [{"signals": {"public_input": 0}, "reset_active": False}],
+             "expected": [0]}]
+```
+
+Use complete legal raw public-signal traces for stateful points. The factory's
+expected scalar emissions must come from contract semantics, never by calling
+the observer under test or copying its answer. The code-owned runtime exercises
+the actual bound callable through the normal transfer/guard, signedness/width,
+and reset-state rules using isolated state. It reports a concrete expected versus
+actual counterexample on mismatch. Controls never contribute DUT coverage hits.
+
+Missing controls are advisory (`NOT_CHECKED`), not a semantic PASS or an arbitrary
+static rejection. Passing LLM-authored expected cases is recorded as
+`DECLARED_WITNESSES_PASS`, not independently established contract correctness.
+Independent expected cases and meaningful contrasting branches still require
+review. This facility is operation-neutral and is tested with opaque identifiers.
 
 Two independent YAML catalogs back this folder, and they are not
 interchangeable:
@@ -108,8 +142,7 @@ in the codebase — used by `validate_operation_coverage`,
 `operation_plan_for_tests`, and, from `sampling.py`, every binding-identity
 lookup (`attach_operation_sampling`, `effective_operation_coverage`,
 `operation_observer_views`, `OperationSamplingMonitor.bind_observers`). Also
-called directly from `multigent/agents/verifier.py` and tested in
-`multigent/verifier_tool/tool_regression/integration/test_operation_coverage.py`.
+called directly from `multigent/agents/verifier.py`.
 
 ### `canonicalize_operation_obligation_claim(claim, operation_names) -> str`
 
@@ -219,10 +252,7 @@ first, preserved ones after. Called by `multigent/agents/verifier.py`
 (`_with_contract_generated_blocks`, unconditionally after canonical metadata is
 available because synthesis is per concept rather than all-or-nothing — this
 overwrites only code-owned portions of `result["operation_coverage"]` before it
-is persisted) and by
-`multigent/scripts/build_taxonomy_release.py` (release gate, called with an
-**empty** `specs` list since the release gate has no LLM output to preserve
-anything from).
+is persisted).
 
 ### `build_operation_coverage_plan(specs, *, sampling_bindings=None, architecture=None, interface=None) -> dict[str, Any]`
 
@@ -251,9 +281,7 @@ function is only ever called from `operation/assertion/generator.py` (a
 sibling consumer in the assertion domain); operation coverage and operation
 assertion generation each derive their own coverage points independently, per
 the "sibling consumers, not layers" rule in [`../../README.md`](../../README.md).
-Called by `multigent/verifier_tool/tool_regression/unit/test_operation_feature_groups.py`,
-`test_operation_sampling.py`, `test_operation_coverage.py` directly, and
-transitively (through `operation_plan_for_tests`) by all production callers.
+Production callers use this builder through `operation_plan_for_tests`.
 
 ### `operation_plan_for_tests(specs, contents, architecture, interface) -> dict[str, Any]`
 
@@ -275,18 +303,18 @@ stamps `bindings["sampling"] = {"template": "canonical_job", "origin":
 before the TB is accepted**. A satisfiable bin receives its concrete witness
 and canonical-job sampling binding; an unreachable, unsupported, or
 inconclusive bin rejects the plan immediately so failure cannot be deferred to
-simulation. These bindings are the markers `InterfaceCoverageTracker.sample_operation`
-and `OperationSamplingMonitor` use to recognize a point whose *value* comes
-from the checked-job classifier rather than a per-cycle DUT read. Also calls
+simulation. These bindings select the checked-job classifier. `sample_operation` links
+its recorded canonical evidence to the coverage point. For a custom observer,
+the runtime monitor samples the bound public value. Caller-supplied fields
+passed to `sample_operation` cannot provide bin values. Also calls
 `sampling.py:operation_observer_views(contents, ignored_ids=canonical_ids)`
 purely to validate LLM-owned custom observer function bodies without
 executing them (return value discarded — validation-only call). Finally
 asserts every obligation ended up with a `sampling` binding, raising
 `OperationSamplingError` listing the missing ones otherwise. This is the
-function `multigent/agents/verifier.py`, `multigent/orchestration/artifacts.py`,
-`multigent/orchestration/verification_tools_node.py`, and
-`multigent/scripts/build_taxonomy_release.py` all actually call — not
-`build_operation_coverage_plan` directly.
+function called by `multigent/agents/verifier.py`,
+`multigent/orchestration/artifacts.py`, and
+`multigent/orchestration/verification_tools_node.py`.
 
 ### `merge_coverage_plans(interface_plan, operation_plan) -> dict[str, Any]`
 
@@ -300,8 +328,8 @@ its `feature_plan`/`compiled_coverage` — to produce
 `verification_manifest`/`verification_manifest_hash`. This is the plan shape
 `InterfaceCoverageTracker` actually consumes at simulation time (see
 [`../README.md`](../README.md)). Called by `multigent/agents/verifier.py`,
-`multigent/orchestration/artifacts.py`, `multigent/orchestration/verification_tools_node.py`,
-and `multigent/scripts/build_taxonomy_release.py` — always as
+`multigent/orchestration/artifacts.py` and
+`multigent/orchestration/verification_tools_node.py` as
 `merge_coverage_plans(build_interface_coverage_plan(interface),
 operation_plan_for_tests(...))`.
 

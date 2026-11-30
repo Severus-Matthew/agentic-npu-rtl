@@ -1,0 +1,8 @@
+id: check.reset_epoch_isolation
+domains: [protocol, lifecycle]
+query: 'reset.{0,30}(abort|epoch|pending|clear)|stale|ghost|reset during'
+source_designs: [gemm_golden, int8_gemm, int8_gemm_hls_golden]
+applies_when: Reset has explicit output default and in-flight cancellation semantics.
+check: Verify the declared reset output values, then start a new epoch and reject effects that can only belong to abandoned work.
+stimulus: Reset during identifiable pending work. Drive a second job with a different signature after reset.
+limit: Flush state only where specified. Data memory or preserved work may persist.

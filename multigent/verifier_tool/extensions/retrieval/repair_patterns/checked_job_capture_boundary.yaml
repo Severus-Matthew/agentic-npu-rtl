@@ -1,0 +1,11 @@
+api: multigent.verifier_tool.record_stimulus
+source_match: runtime_diagnostic
+exception_type: CoverageRuntimeError
+detail_pattern: >-
+  TB stimulus differs from role-bound accepted transfers for [^;]+; input_counts=\{(?=[^.]+?'captured_scalars': [1-9]).+A checked-stimulus record consumes one complete frozen job and all captured evidence since its boundary\..+represent its complete declared shape\.
+source_designs: [mase_softermax_flat, mase_softermax_o09r1, softermax]
+symptom: One checked-job record was paired with a buffer containing accepted traffic from other frames.
+applies_when: The runtime reports a nonempty accepted buffer with a different shape and the source records one frame after driving a batch.
+confirm: Count accepted operands and retired results between ledger boundaries. Confirm that the recorder is called after multiple independent frames have already transferred.
+repair: Drive and collect one complete legal job before recording it, then start the next job. For a contract-defined batched job, declare and record its complete input and output shape. Keep independently computed expected data and actual captured data in their own mappings.
+limit: Preserve the declared job shape and all required cases across the corrected recording boundaries.

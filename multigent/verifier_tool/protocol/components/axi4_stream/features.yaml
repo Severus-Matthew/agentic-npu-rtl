@@ -1,0 +1,41 @@
+axis_packet_length:
+  scope: standard_channel
+  match: {protocol_profile: axi4_stream, protocol_channels: [stream], required_fields: [last]}
+  description: Cover single-beat and multi-beat AXI4-Stream packets.
+axis_keep_pattern:
+  scope: standard_channel
+  match: {protocol_profile: axi4_stream, protocol_channels: [stream], required_fields: [keep]}
+  description: Cover full, partial, and empty terminal byte qualification.
+  coverage:
+    bins:
+      - {name: full, intent: Every byte lane has TKEEP asserted.}
+      - {name: partial, intent: A nonzero subset of byte lanes has TKEEP asserted.}
+      - {name: empty_last, required: false, intent: TLAST closes a packet with all TKEEP bits clear.}
+
+axis_stall_position:
+  scope: standard_channel
+  match: {protocol_profile: axi4_stream, protocol_channels: [stream], required_fields: [last]}
+  description: Apply backpressure at packet start, middle, and terminal transfer.
+  coverage:
+    bins:
+      - {name: first_beat, intent: Stall the first presented beat of a packet.}
+      - {name: middle_beat, intent: Stall a non-first non-terminal beat.}
+      - {name: last_beat, intent: Stall a beat with TLAST, when TLAST exists.}
+
+axis_back_to_back_packets:
+  scope: standard_channel
+  match: {protocol_profile: axi4_stream, protocol_channels: [stream], required_fields: [last]}
+  description: Cover packet spacing around accepted TLAST.
+  coverage:
+    bins:
+      - {name: no_gap, intent: First beat of the next packet transfers on the edge after TLAST.}
+      - {name: with_gap, intent: At least one non-transfer edge separates packets.}
+
+axis_sideband_partition:
+  scope: standard_field
+  match: {protocol_profile: axi4_stream, protocol_channels: [stream], protocol_fields: [id, dest, user]}
+  description: Exercise zero and nonzero values for every implemented stream sideband.
+  coverage:
+    bins:
+      - {name: zero, intent: Accepted transfer carries an all-zero sideband value.}
+      - {name: nonzero, intent: Accepted transfer carries a nonzero sideband value.}

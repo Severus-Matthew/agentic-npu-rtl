@@ -192,6 +192,69 @@
     },
     {
       "type": "object", "additionalProperties": false,
+      "required": ["classifier_profile", "result_data_type"],
+      "properties": {
+        "classifier_profile": {"type": "string", "enum": ["integer_relu"]},
+        "result_data_type": {"type": "string", "minLength": 1}
+      }
+    },
+    {
+      "type": "object", "additionalProperties": false,
+      "required": ["classifier_profile", "bias_conversion", "result_data_type"],
+      "properties": {
+        "classifier_profile": {"type": "string", "enum": ["integer_bias_add"]},
+        "bias_conversion": {"type": "string", "enum": ["exact", "wrap_twos_complement_after_add"]},
+        "result_data_type": {"type": "string", "minLength": 1}
+      }
+    },
+    {
+      "type": "object", "additionalProperties": false,
+      "required": ["classifier_profile", "scale_multiplier", "scale_shift", "zero_point", "rounding", "saturation", "result_data_type"],
+      "properties": {
+        "classifier_profile": {"type": "string", "enum": ["integer_affine_quantize"]},
+        "scale_multiplier": {"type": "integer", "minimum": 1, "maximum": 2147483647},
+        "scale_shift": {"type": "integer", "minimum": 0, "maximum": 62},
+        "zero_point": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647},
+        "rounding": {"type": "string", "enum": ["nearest_ties_to_even"]},
+        "saturation": {"type": "string", "enum": ["clamp"]},
+        "result_data_type": {"type": "string", "minLength": 1}
+      }
+    },
+    {
+      "type": "object", "additionalProperties": false,
+      "required": ["classifier_profile", "scale_multiplier", "scale_shift", "rounding", "result_conversion", "result_data_type"],
+      "properties": {
+        "classifier_profile": {"type": "string", "enum": ["integer_fixed_point_scale"]},
+        "scale_multiplier": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647},
+        "scale_shift": {"type": "integer", "minimum": 0, "maximum": 62},
+        "rounding": {"type": "string", "enum": ["arithmetic_floor"]},
+        "result_conversion": {"type": "string", "enum": ["exact", "wrap_twos_complement"]},
+        "result_data_type": {"type": "string", "minLength": 1}
+      }
+    },
+    {
+      "type": "object", "additionalProperties": false,
+      "required": ["classifier_profile", "mask_mode", "result_conversion", "result_data_type"],
+      "properties": {
+        "classifier_profile": {"type": "string", "enum": ["integer_binary_mask"]},
+        "mask_mode": {"type": "string", "enum": ["binary_keep"]},
+        "result_conversion": {"type": "string", "enum": ["exact", "wrap_twos_complement"]},
+        "result_data_type": {"type": "string", "minLength": 1}
+      }
+    },
+    {
+      "type": "object", "additionalProperties": false,
+      "required": ["classifier_profile", "accumulator_data_type", "reduction_conversion", "result_conversion", "result_data_type"],
+      "properties": {
+        "classifier_profile": {"type": "string", "enum": ["integer_dot_product", "integer_value_reduction"]},
+        "accumulator_data_type": {"type": "string", "minLength": 1},
+        "reduction_conversion": {"type": "string", "enum": ["exact", "wrap_twos_complement_after_each_add"]},
+        "result_conversion": {"type": "string", "enum": ["exact", "wrap_twos_complement"]},
+        "result_data_type": {"type": "string", "minLength": 1}
+      }
+    },
+    {
+      "type": "object", "additionalProperties": false,
       "required": ["classifier_profile", "reason"],
       "properties": {
         "classifier_profile": {"type": "string", "enum": ["llm_extension"]},

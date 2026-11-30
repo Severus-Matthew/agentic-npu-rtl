@@ -1,0 +1,11 @@
+api: multigent.verifier_tool.contract_coverage
+source_match: runtime_diagnostic
+exception_type: CoverageRuntimeError
+detail_pattern: >-
+  OBSERVER_CONTRACT_CASE_ERROR point='[^']+' case='[^']+' step=\d+: ValueError: OBSERVER_WITNESS_MISSING_SIGNAL signal='[A-Za-z_][A-Za-z0-9_]*'
+source_designs: [fixed_softermax_1d, mase_softermax_flat, mase_softermax_o09r1]
+symptom: A declared synthetic observer witness omits a public signal read by the bound sampling path.
+applies_when: The checked witness identifies a specific missing signal and snapshot index.
+confirm: Compare that snapshot against the compiled event, guards, and field bindings. A transfer event reads its exact valid and ready ports before reading the payload.
+repair: Supply the missing raw bit-pattern value on each applicable witness row. Derive handshake values and expected emissions independently from the frozen contract. Include both an accepted sample and a legal sample with no emission.
+limit: Keep the live sampler and observer contract intact. Synthetic witness emissions never award DUT coverage.

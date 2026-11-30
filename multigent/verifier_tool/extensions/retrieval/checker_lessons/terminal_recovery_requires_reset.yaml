@@ -1,0 +1,9 @@
+id: check.terminal_recovery_requires_reset
+evidence: checker_counterexample
+domains: [lifecycle]
+query: 'terminal.{0,26}(lock|recovery|reset)|sticky.{0,30}reset|lock.{0,22}until reset|recovery.{0,20}reset|early unlock'
+source_designs: [csrng_cmd_flat, csrng_command_lifecycle, csrng_main_sm]
+applies_when: The contract declares a terminal state that can be cleared only through reset.
+check: Establish terminal entry, check lock persistence while reset is inactive, and require a later accepted reset and the legal post-reset state for recovery. Keep a trace that ends while locked distinct from one that contains recovery.
+stimulus: Contrast legal lock/reset/recovery with early unlock, lock through end of trace, and a pre-fault Idle sample followed by lock without reset.
+limit: Reset polarity, synchrony, entry and permissible recovery timing come from the contract.

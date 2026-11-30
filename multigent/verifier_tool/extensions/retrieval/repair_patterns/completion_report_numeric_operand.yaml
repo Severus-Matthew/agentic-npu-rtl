@@ -1,0 +1,17 @@
+api: multigent.verifier_tool.check_transaction_completion_payloads
+exception_type: TypeError
+source_match: numeric_result
+detail_pattern: >-
+  unsupported operand type\(s\) for (?P<operator>\S+): (?:'dict' and 'int'|'int' and 'dict')
+source_designs: []
+symptom: A numeric or bitwise operator received a dictionary and an integer.
+applies_when: The failing expression directly uses the completion payload checker's result as an integer operand.
+confirm: Inspect the exact imported checker and failing expression. The checker returns a report containing passed, errors and observation counts.
+repair: >-
+  Keep the accepted transaction trace and independently expected payloads connected to the checker.
+  Assign the returned dictionary to report and check it with
+  `assert report["passed"], report["errors"]`. If a count is required, read the named count field.
+  Verify a correct completion and a completion with a changed payload so the latter still fails the check.
+limit: >-
+  Applies only to consuming the completion report. Diagnose any reported transaction association,
+  missing completion or payload errors using the current contract and trace.

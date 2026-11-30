@@ -1,5 +1,10 @@
 # Stimulus — Lifecycle Domain
 
+Build a stimulus plan from resolved policy and bind it to actual command,
+reset, and status signals. Choose the command driver or the control-plane
+sequencer according to the declared acceptance rule. Use observed boundaries
+when interrupting a job or checking recovery.
+
 This is the `lifecycle` leg of the three-domain stimulus taxonomy described in
 [`../README.md`](../README.md) and [`../../README.md`](../../README.md). It
 covers reset/command-legality/job/busy/completion/error/recovery behavior. It
@@ -21,7 +26,7 @@ As with `protocol/`, this folder splits cleanly into planning and execution:
 | File | Touches `dut`? | Kind |
 |---|---|---|
 | `stimulus_generator.py` | No | Builds a declarative scenario list from a frozen interface + operation metadata. No `cocotb` import. |
-| `cocotb.py` | Yes | A small set of role-bound cocotb primitives, built on top of `protocol/stimulus/cocotb.py`, for driving one command channel, reading status signals, and (for `control_plane_sequence` operations) executing a register-mapped job start/completion sequence over an AXI4-Lite control bus. |
+| `cocotb.py` | Yes | Public imports for the command, status, and control-plane sequence drivers in `../components/`. |
 
 **These two files are not a direct pipeline.** `build_lifecycle_stimulus_plan`
 never calls anything in `cocotb.py`. The automatic campaign consumes the
@@ -34,7 +39,7 @@ are not generically interpreted one by one.
 
 - `__init__.py` — re-exports the public names below.
 - `stimulus_generator.py` — declarative scenario planning.
-- `cocotb.py` — role-bound cocotb primitives.
+- `cocotb.py` — public imports for the role-bound lifecycle drivers.
 
 ## `__init__.py`
 
@@ -44,7 +49,7 @@ Re-exports `LifecycleStimulusGenerationError`, `build_lifecycle_stimulus_plan`
 `drive_accepted_command_on_reset_release`, `drive_control_plane_sequence`,
 `wait_clock_cycles` (from `cocotb.py`). `../__init__.py` and `multigent/verifier_tool/__init__.py`
 re-export the same names further up the facade chain.
-`../../protocol/stimulus/drivers/axi_lite.py`
+`../../protocol/components/axi4_lite/driver.py`
 imports `drive_accepted_command` directly from
 `multigent.verifier_tool.lifecycle.stimulus` (a `protocol/` file depending on
 a `lifecycle/` file within this same `stimulus` package) because accepting an
@@ -124,9 +129,7 @@ It is also listed among the contract-level checks in
 `../../CONTRACT_REVIEWER_INTEGRATION.md` (it is a separate call, not one of the
 checks `review_contract_deterministically` runs) — there it is
 called purely to see whether it raises (i.e. "is command/reset/status
-resolvable at all"), not for its scenario content. Directly unit-tested by
-`multigent/verifier_tool/tool_regression/integration/test_lifecycle_automation.py` and
-`multigent/verifier_tool/tool_regression/integration/test_lifecycle_policy_pool.py`.
+resolvable at all"), not for its scenario content.
 
 **How `../../orchestration/campaign.py` consumes it.**
 `run_code_owned_verification_campaign(dut, interface, operation_metadata,
@@ -149,21 +152,21 @@ resolved reset, and requires the next accepted start to make clean progress.
 Illegal-command and recovery probes are still driven by the campaign's
 dedicated code rather than by a generic scenario interpreter.
 
-## `cocotb.py` — role-bound execution primitives
+## Role-bound execution primitives
 
 Module docstring: "Small role-bound cocotb primitives used by the lifecycle
 campaign." Everything here is a thin, lifecycle-specific layer over
-`protocol/stimulus/cocotb.py`.
+`protocol/components/ready_valid/driver.py`.
 
 `class LifecycleDriveError(ProtocolDriveError)` — subclasses the protocol
-domain's drive error (contrast with `protocol/stimulus/drivers/axi_lite.py`'s
+domain's drive error (contrast with `protocol/components/axi4_lite/driver.py`'s
 `AxiLiteMemoryDriveError`, which does not subclass it).
 
 `_command_channel(command: Mapping[str, Any]) -> dict[str, Any]` (private) —
 translates a lifecycle "command" binding
 (`{channel, signals: {valid, ready, payload}, metadata_fields: [{signal}, ...]}`)
 into the generic `{name, direction: "input", valid, ready, fields: {payload,
-...metadata_fields}}` shape `protocol/stimulus/cocotb.py`'s primitives expect.
+...metadata_fields}}` shape `protocol/components/ready_valid/driver.py`'s primitives expect.
 This is the lifecycle-domain analogue of
 `../../protocol/stimulus/stimulus_generator.py::_generic_ready_valid_group`'s per-channel
 binding and `../../orchestration/campaign.py::_channel` — a third independent constructor of
@@ -175,7 +178,7 @@ the same informal "channel" contract (see
 Validates every key in `metadata_values` is actually one of `command`'s
 declared `metadata_fields`, then drives exactly one beat
 (`{payload: value, **metadata_values}`) through
-`protocol/stimulus/cocotb.py::drive_protocol_transfers` via `_command_channel`,
+`protocol/components/ready_valid/driver.py::drive_protocol_transfers` via `_command_channel`,
 asserting exactly one beat came back accepted, and returns the accepted
 payload as `int`.
 
@@ -192,7 +195,7 @@ illegal-command probe in `run_code_owned_verification_campaign`,
 illegal-command and misaligned-address error probes inside
 `_run_axi_lite_operation_campaign`. Note that a *normal* AXI4-Lite job's command
 is not driven from any of these sites:
-`../../protocol/stimulus/drivers/axi_lite.py::execute_axi_lite_memory_job` calls
+`../../protocol/components/axi4_lite/driver.py::execute_axi_lite_memory_job` calls
 this function separately (two sites, one per serving path), as a concurrent
 `cocotb.start_soon` task, to accept the job-start command with the chosen
 memory-base metadata while its memory-subordinate event loop simultaneously
@@ -221,13 +224,7 @@ subcampaign also calls it directly to close simultaneous command/READY
 arrival before its command-stall probes. The generic call is made from
 `run_code_owned_verification_campaign`, immediately after the per-phase
 reset-abort loop, specifically "to make command VALID and READY arrive
-together on reset release" and prove post-abort recovery. Confirmed by
-`multigent/verifier_tool/tool_regression/integration/test_lifecycle_automation.py::test_automatic_campaign_executes_a_golden_checked_simultaneous_command_job`,
-which asserts the exact string
-`"command_reset_release=(reset_name, int(active_value))"` appears in
-`inspect.getsource(run_code_owned_verification_campaign)` and that
-`"drive_accepted_command_on_reset_release"` appears in
-`inspect.getsource(run_code_owned_operation_case)`.
+together on reset release" and prove post-abort recovery.
 
 ### `drive_control_plane_sequence(dut, clock_name, control_group, sequence, actions, *, resolve_value_from, response_stall_cycles=0, protocol_probe_plan=None, timeout_cycles=262_144) -> None`
 
@@ -237,9 +234,9 @@ Executes one `control_plane_sequence` action list (`job_start.actions` or
 over the operation's AXI4-Lite control bus. It builds a `cocotbext-axi`
 `AxiLiteMaster` from `control_group`'s compiled write_address / write_data /
 write_response / read_address / read_data channels (through
-`protocol/stimulus/drivers/_bus_binding.py::bind_channel_bus`). The
+`protocol/_shared/bus_binding.py::bind_channel_bus`). The
 accelerator is the *subordinate* on this bus — the opposite role from the
-AXI4-Lite memory-serving driver in `protocol/stimulus/drivers/axi_lite.py`, so
+AXI4-Lite memory-serving driver in `protocol/components/axi4_lite/driver.py`, so
 that driver does not apply here. Per action:
 
 - `write_reg` — writes `resolve_value_from(action["value_from"])` (a data
@@ -264,7 +261,7 @@ actual stall-bin credit still comes from the runtime's observed handshake length
 A negative value
 raises. `protocol_probe_plan` (from
 `protocol/stimulus/stimulus_generator.py::resolved_control_plane_probe_plan`)
-runs `protocol/stimulus/drivers/axi_lite_control.py::drive_axi_lite_control_probes`
+runs `protocol/components/axi4_lite/control_probes.py::drive_axi_lite_control_probes`
 after the actions (unaligned/sparse/zero-strobe/concurrent probes and any
 `response_stall_lengths` in the plan), using the first `job_start` `write_reg`
 with `half: low` and a `data_object` as the non-destructive pointer register;
@@ -281,7 +278,7 @@ no probe transaction).
 transaction completes so it runs concurrently with the AXI4 memory drivers; and
 an empty-action call that carries the post-job protocol probes). Exported as
 `multigent.verifier_tool.drive_control_plane_sequence`. Its event-side
-counterpart is `../assertion/control_plane_sequence_tracker.py`.
+counterpart is `../components/control_plane_sequence/tracker.py`.
 
 ### `wait_clock_cycles(dut, clock_name, cycles) -> None`
 

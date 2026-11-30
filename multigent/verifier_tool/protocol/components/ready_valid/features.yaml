@@ -1,0 +1,60 @@
+handshake_states:
+  scope: channel
+  match:
+    coverage_tag: handshake
+    required_roles: [valid, ready]
+  description: Cover all producer-valid and consumer-ready states.
+  assertion: {checker: null}
+  coverage:
+    sampler: valid_ready_cross
+    bins:
+      - {name: idle, values: {valid: 0, ready: 0}, intent: valid=0 and ready=0}
+      - {name: receiver_ready, values: {valid: 0, ready: 1}, intent: valid=0 and ready=1}
+      - {name: backpressured, values: {valid: 1, ready: 0}, intent: valid=1 and ready=0}
+      - {name: transfer, values: {valid: 1, ready: 1}, intent: valid=1 and ready=1}
+  stimulus:
+    strategy: channel_schedule
+    scenarios:
+      - {name: idle, schedule: {arrival_order: none, stall_cycles: 0, transfers: 0}}
+      - {name: simultaneous_transfer, schedule: {arrival_order: simultaneous, stall_cycles: 0}}
+      - {name: back_to_back_transfers, schedule: {arrival_order: simultaneous, stall_cycles: 0, transfers: 2}}
+
+handshake_arrival_order:
+  scope: channel
+  match:
+    coverage_tag: handshake
+    required_roles: [valid, ready]
+  description: Exercise legal independent assertion order for VALID and READY.
+  assertion: {checker: null}
+  coverage:
+    sampler: handshake_arrival_order
+    bins:
+      - {name: simultaneous, event: simultaneous, intent: Transfer is first presented with valid=1 and ready=1.}
+      - {name: valid_before_ready, event: valid_before_ready, intent: Producer presents VALID before the receiver raises READY.}
+      - {name: ready_before_valid, event: ready_before_valid, intent: Receiver presents READY before the producer raises VALID.}
+  stimulus:
+    strategy: channel_schedule
+    scenarios:
+      - {name: ready_before_valid, schedule: {arrival_order: ready_before_valid, stall_cycles: 0}}
+
+stall_stability:
+  scope: channel
+  match:
+    coverage_tag: stall_stability
+    required_roles: [valid, ready]
+    observed_roles: [payload, metadata, last, keep, transaction_id]
+  description: Exercise a stalled transfer and hold all producer-owned content stable.
+  assertion:
+    checker: stall_stability
+  coverage:
+    sampler: completed_stall_length
+    bins:
+      - {name: one_cycle_stall, range: [1, 1], intent: Observe exactly one stalled cycle.}
+      - {name: short_stall, range: [2, 4], intent: Observe two through four consecutive stalled cycles.}
+      - {name: long_stall, range: [5, null], intent: Observe five or more consecutive stalled cycles.}
+  stimulus:
+    strategy: channel_schedule
+    scenarios:
+      - {name: one_cycle_stall, schedule: {arrival_order: valid_before_ready, stall_cycles: 1}}
+      - {name: short_stall, schedule: {arrival_order: valid_before_ready, stall_cycles: 3}}
+      - {name: long_stall, schedule: {arrival_order: valid_before_ready, stall_cycles: 6}}

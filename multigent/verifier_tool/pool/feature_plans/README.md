@@ -1,5 +1,10 @@
 # Feature Plans
 
+Use a feature plan to answer which checks, scenarios, and samplers apply to
+one frozen contract. Each domain resolves its own bindings. The
+[shared compiler](compiler.py) produces the separate assertion, coverage,
+and stimulus views consumed by the runtime-facing packages.
+
 `feature_plans/` is where the three verification domains — `protocol`,
 `lifecycle`, `operation` — turn a frozen Architect contract (plus, for
 `operation`, the compiled canonical metadata from
@@ -28,8 +33,8 @@ matchers) with the top-level [`../../feature_plan.py`](../../feature_plan.py)
 | File | Role |
 |---|---|
 | `protocol_features.yaml` | Declarative catalog: channel/protocol-rule features, their match conditions, and default assertion/coverage/stimulus wiring |
-| `lifecycle_features.yaml` | Declarative catalog: reset/command/job/status features and `operation_coverage` lifecycle-vs-operation cross bins |
-| `operation_features.yaml` | Declarative code-owned catalog: integer `matrix_multiply`, raw `attention_qk`, standalone signed fixed-point `attention_scale`, and restricted integer `sparse_attention`; other operations require contract-local extensions |
+| `lifecycle_features.yaml` | Catalog index for command, reset, retirement, and status component definitions, plus the shared job-lifecycle obligation |
+| `operation_features.yaml` | Code-owned operation family catalog. Composite and specialized profiles load component fragments. Fixed-shape primitive families take their bins from each component's profile. |
 | `resolved_feature_plan.schema.json` | JSON Schema every domain's *output* must satisfy — the one shape `assertion`/`coverage`/`stimulus` all trust |
 | `catalog.py` | Loads + structurally validates the three YAML catalogs above |
 | `common.py` | Shared helpers: id-safety, reset lookup, interface/standard-plan unwrapping, one `feature_record()` constructor |

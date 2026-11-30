@@ -1,0 +1,10 @@
+api: multigent.verifier_tool.capture_public_port_trace
+source_match: validation
+detail_pattern: >-
+  capture_public_port_trace result has no 'result' key; source=\d+, line=\d+\. Read evidence\['stimulus_result'\]
+source_designs: [fixed_softermax_1d, mase_softermax_flat, mase_softermax_o09r1]
+symptom: A checked-stimulus call loses the captured coroutine result after reading an unsupported key from public trace evidence.
+applies_when: The source checker proves the mapping came from the imported public trace capture.
+confirm: Compare the lookup against the API return fields. A default empty mapping can hide the lookup error until the ledger checks the declared and captured shapes.
+repair: Read evidence['stimulus_result'] for the coroutine return value and evidence['cycle_trace'] for the sampled public signals. Submit actual accepted inputs and observed outputs with independent expectations at the existing checked-job boundary.
+limit: Apply this change only to the proven capture return. A custom adapter may use different keys, and a real job-boundary mismatch needs separate diagnosis.

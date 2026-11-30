@@ -1,0 +1,9 @@
+id: check.bounded_response_drain
+evidence: checker_counterexample
+domains: [protocol]
+query: 'response drain|pending.{0,18}response|missing response|drop.{0,18}response|outstanding.{0,16}response|response.{0,22}count|bounded progress|response timeout'
+source_designs: [axi_id_flat, axi_id_namespace_remapper, stream_down_flat, axis_64_to_16_downsizer, tlul_sram_flat, tlul_sram_integrity_adapter]
+applies_when: Accepted work requires one or more later public responses or terminal observations.
+check: Count accepted requests, required responses, responses presented, and responses accepted at their own boundaries. Match full response identity and data. After a legal bounded drain require an empty pending set except for contract-defined aborts. A pairwise loop over the common prefix cannot check a missing tail.
+stimulus: Drain normal traffic under legal response backpressure and delete only the final response in a checker control. Also exercise an early or extra response. For a progress stall inspect driver READY, peer start, and the public handshakes before attributing the stall.
+limit: Use the contract bound and legal peer behavior. A local timeout without the required setup or observations leaves the cause unresolved.

@@ -746,7 +746,8 @@ def operation_plan_for_tests(
     )  # Validate only LLM-owned observer bodies without executing sources.
     missing = [item["id"] for item in plan["obligations"] if not item["bindings"].get("sampling")]
     if missing:
-        raise OperationSamplingError(f"Missing operation sampling bindings: {sorted(missing)}; use a reusable template or custom observer")
+        from .sampling import _BINDING_REPAIR
+        raise OperationSamplingError(f"Missing operation sampling bindings: {sorted(missing)}; use a reusable template or custom observer" + _BINDING_REPAIR)
     plan["operation_metadata"] = metadata
     return plan
 

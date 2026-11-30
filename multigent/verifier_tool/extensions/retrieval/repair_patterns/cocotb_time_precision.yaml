@@ -1,0 +1,10 @@
+api: cocotb.utils.get_sim_steps
+source_match: runtime_diagnostic
+exception_type: ValueError
+detail_pattern: 'Unable to accurately represent [^()\r\n]+\((?:step|fs|ps|ns|us|ms|sec)\) with the simulator precision of 1e[+-]?\d+'
+source_designs: [reduction_layer, replicated_u16_reduction]
+symptom: A requested delay or clock interval cannot be represented at the simulator time precision.
+applies_when: The current exception includes the requested value, unit, and actual simulator precision.
+confirm: Convert the interval and the clock phases to simulator steps and check that each required physical duration is representable.
+repair: For a phase-only wait use a declared scheduling trigger or a positive simulator step that fits before the next required edge. If the contract requires the exact physical interval, configure compatible simulator precision in the runner and preserve the RTL revision and requested interval.
+limit: Preserve required physical periods and pulse widths exactly. A pre-edge settling step must finish before the next accepting edge.

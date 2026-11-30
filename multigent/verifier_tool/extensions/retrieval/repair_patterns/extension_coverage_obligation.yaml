@@ -1,0 +1,15 @@
+api: multigent.verifier_tool.sample_extension_coverage
+exception_type: CoverageRuntimeError
+source_match: runtime_diagnostic
+detail_pattern: >-
+  No required extension coverage obligation for ['"].+['"]
+source_designs: []
+symptom: A coverage sample refers to an ID without an active extension coverpoint.
+applies_when: The coverage runtime rejected the submitted request ID as an extension obligation.
+confirm: Check the resolved obligation ID and its template. An operation coverpoint can have a similar name and a different template.
+repair: >-
+  Use the resolved extension request ID and its declared bins when reporting
+  extension coverage. For an operation coverpoint owned by the operation
+  sampler, bind the observer to that point and use the appropriate operation
+  reporting path. Verify an actual observation on the resolved obligation.
+limit: A matching prefix does not establish ownership. Preserve active obligations and their denominators.

@@ -1,0 +1,15 @@
+api: multigent.verifier_tool.record_operation_solver_result
+exception_type: CoverageRuntimeError
+source_match: runtime_diagnostic
+detail_pattern: >-
+  Unknown solver coverage target \S+
+source_designs: []
+symptom: The solver result reporting API cannot resolve the named coverage target.
+applies_when: The verifier coverage runtime reports an unknown solver coverage target.
+confirm: Compare the submitted operation, point, and bin with the active instrumented coverage obligations.
+repair: >-
+  Report the SolverTargetResult using the exact operation, coverpoint, and bin
+  from the active plan. Keep the solver predicate tied to the same declared
+  behavior. Exercise a declared target and check that an unknown target is
+  still rejected.
+limit: Solver evidence records reachability. A runtime hit requires observed behavior.

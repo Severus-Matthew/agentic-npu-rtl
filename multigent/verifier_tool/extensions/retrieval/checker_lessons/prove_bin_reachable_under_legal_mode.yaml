@@ -1,0 +1,9 @@
+id: check.prove_bin_reachable_under_legal_mode
+evidence: checker_counterexample
+domains: [operation]
+query: 'rounding|tie|reachability|solver|unreachable|writeback'
+source_designs: [banked_20x20_bf16_gemm, gemm_layer, reduction_layer, replicated_u16_reduction]
+applies_when: Constraints restrict a result range or the selected mode bypasses a stage.
+check: Include the mode qualifier and legal input constraints in the predicate. Keep forbidden observations in assertions and use reachable behaviors as positive targets.
+stimulus: Test a legal witness plus a trace that has the same raw value in a bypassed mode. Record solver outcome and actual coverage independently.
+limit: An unhit or a bounded search without a witness does not prove a predicate impossible.

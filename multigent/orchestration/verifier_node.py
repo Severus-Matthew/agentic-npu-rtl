@@ -20,6 +20,7 @@ _NON_SEMANTIC_RUNTIME_MARKERS = (
     "Verifier provenance must be",
     "Verifier frozen_architecture must be",
     "Verifier context missing frozen artifacts",
+    "Model input contains evaluation bookkeeping",
 )
 
 
@@ -86,6 +87,9 @@ def make_verifier_node(
             draft = getattr(runtime, "last_generated_result", None)
             if isinstance(draft, Mapping):
                 failure["verifier_draft"] = dict(draft)
+            checkpoint = getattr(runtime, "last_domain_checkpoint", None)
+            failure["verifier_domain_checkpoint"] = dict(checkpoint) if isinstance(checkpoint, Mapping) else None
+            failure["verifier_generation_trace"] = dict(getattr(runtime, "last_generation_trace", {}))
             addressed = getattr(runtime, "last_addressed_findings", None)
             if addressed:
                 failure["verifier_addressed_findings"] = sorted(addressed)
@@ -111,6 +115,8 @@ def make_verifier_node(
 
         return {
             **update,
+            "verifier_domain_checkpoint": None,
+            "verifier_generation_trace": dict(getattr(runtime, "last_generation_trace", {})),
             "verifier_review_status": "PENDING",
             "verifier_review_result": None,
             "verifier_review_hashes": {},

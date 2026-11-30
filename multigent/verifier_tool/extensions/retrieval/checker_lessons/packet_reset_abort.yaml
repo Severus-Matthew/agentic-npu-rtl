@@ -1,0 +1,9 @@
+id: check.packet_reset_abort
+evidence: checker_counterexample
+domains: [protocol]
+query: 'packet.{0,26}(reset|abort)|fragment.{0,22}(reset|abort)|mid.packet reset|partial packet|reset.{0,18}packet'
+source_designs: [stream_down_flat, axis_64_to_16_downsizer]
+applies_when: Reset cancels a partially accepted packet or an unretired output fragment under the contract.
+check: Update pending packet state from accepted input and output events. Credit abort coverage only when reset actually interrupts that pending state. Clear only the state the contract cancels and verify the first complete post-reset packet separately.
+stimulus: Compare reset during distinguishable pending work with the same reset between two completed packets. Only the first trace should hit the abort predicate.
+limit: Reset and completion in the same cycle follow the specified priority. Idle reset and packet abort are distinct observations.

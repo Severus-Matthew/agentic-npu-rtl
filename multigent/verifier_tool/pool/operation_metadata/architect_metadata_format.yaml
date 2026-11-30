@@ -173,6 +173,41 @@ arithmetic:
     arithmetic_metadata.schema.json. The compiler never infers sparse-attention
     normalization, mask semantics, reduction axes, or numeric conversions.
   classifier_profiles:
+    integer_relu:
+      coverage_family: relu
+      required_object_roles: [activation_input, activation_output]
+      required_numeric_declarations: [result_data_type]
+      exact_semantics: Apply max(0, x) elementwise to the accepted input.
+    integer_bias_add:
+      coverage_family: bias_add
+      required_object_roles: [value, bias, result]
+      required_numeric_declarations: [bias_conversion, result_data_type]
+      exact_semantics: Add the accepted bias operand elementwise, or broadcast an explicitly scalar bias.
+    integer_fixed_point_scale:
+      coverage_family: fixed_point_scale
+      required_object_roles: [value, result]
+      required_numeric_declarations: [scale_multiplier, scale_shift, rounding, result_conversion, result_data_type]
+      exact_semantics: Multiply the accepted value and use arithmetic-floor right shift.
+    integer_binary_mask:
+      coverage_family: binary_mask
+      required_object_roles: [value, keep, result]
+      required_numeric_declarations: [mask_mode, result_conversion, result_data_type]
+      exact_semantics: Preserve each value where the accepted unsigned one-bit keep operand is one, and emit zero otherwise.
+    integer_affine_quantize:
+      coverage_family: affine_quantize
+      required_object_roles: [value, result]
+      required_numeric_declarations: [scale_multiplier, scale_shift, zero_point, rounding, saturation, result_data_type]
+      exact_semantics: Scale and round to nearest even, add the declared zero point, and clamp to the output type.
+    integer_dot_product:
+      coverage_family: dot_product
+      required_object_roles: [left_operand, right_operand, result]
+      required_numeric_declarations: [accumulator_data_type, reduction_conversion, result_conversion, result_data_type]
+      exact_semantics: Sum paired products in the declared dense order into one scalar result.
+    integer_value_reduction:
+      coverage_family: value_reduction
+      required_object_roles: [weights, values, result]
+      required_numeric_declarations: [accumulator_data_type, reduction_conversion, result_conversion, result_data_type]
+      exact_semantics: Reduce accepted weights and values to one weighted sum in declared dense order.
     integer_block_matmul:
       coverage_family: block_matmul
       exact_semantics: >-
@@ -333,6 +368,10 @@ lifecycle:
     vocabulary: lifecycle_policy_pool
     selection_rule: Every key in the pool's policies map must have one supported value.
     status_applicability: Policies for busy, completion, or error apply when the corresponding status signal is bound.
+    data_only_ready_valid: >-
+      Select stream_transfers, output_transfers, and on_final_output_transfer
+      for a fixed-shape operation on separate data channels with no command or
+      status endpoints. Jobs are checked using accepted input and output beats.
   job_accept_channel:
     required_fields:
       - channel

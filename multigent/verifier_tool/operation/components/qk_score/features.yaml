@@ -1,0 +1,9 @@
+aliases: [attention_qk, qk_score, query_key_score]
+optional_concepts: {}
+baseline_concepts: [dimensions, operand_values, accumulation, attention_scores]
+starter_bins:
+  dimensions: [fixed_shape]
+  operand_values: [zero, positive, negative, minimum, maximum]
+  accumulation: [ordinary, positive_boundary, negative_boundary, positive_overflow, negative_overflow, cancellation, mixed_sign_terms, last_term_only]
+  attention_scores: [zero_score, positive_score, negative_score]
+feature_groups: {}

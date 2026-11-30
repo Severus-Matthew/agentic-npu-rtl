@@ -1,0 +1,8 @@
+id: check.stalled_transfer_retention
+domains: [protocol]
+query: '\bstall\b|backpressure|wait.state|payload stability'
+source_designs: [gemm_golden, int8_gemm, int8_gemm_hls_golden, mase_rmsnorm, mase_rmsnorm_flat, obi_to_apb, obi_to_apb_bridge, obi_to_apb_flat_wrapper, rms_norm_2d, wbxclk, wishbone_cross_clock]
+applies_when: The producer must hold a presented transfer through its accepting edge.
+check: Capture the entire producer-owned bundle on the first stalled cycle. Compare every held snapshot through the release edge, including the accepted payload.
+stimulus: Use distinct neighboring transactions and exercise both a multi-cycle hold and a transfer accepted directly after a hold.
+limit: Edge, cancellation, and reset exceptions come from the interface contract.

@@ -1,0 +1,9 @@
+id: check.stall_polarity_at_acceptance
+evidence: checker_counterexample
+domains: [protocol]
+query: 'active.high stall|low.ready.{0,28}stall|wishbone.{0,36}stall|stall.{0,28}accepting edge'
+source_designs: [wbxclk, wishbone_cross_clock]
+applies_when: A producer can be backpressured by an active-high STALL pin or a deasserted READY pin.
+check: Bind acceptance and stall polarity from the interface contract. Hold the producer request fields from the first valid stalled cycle through the eventual accepting edge. Apply the declared abort or inactive-cycle boundary to pending state.
+stimulus: Use consecutive legal requests with different data and one real stall. Change a request field only on the accepting edge of the stalled transfer in a negative trace.
+limit: A trace without a stalled request supplies no stall-coverage witness.

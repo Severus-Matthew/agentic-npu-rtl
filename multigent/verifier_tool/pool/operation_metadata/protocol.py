@@ -3,11 +3,18 @@
 from __future__ import annotations
 
 from collections import deque
+from copy import deepcopy
+import inspect
 from math import prod
+from types import MappingProxyType
 from typing import Any, Mapping
 from .io_metadata import require_supported_serialization
 from .packed_encoding import pack_words
 
+from multigent.verifier_tool.lifecycle.components.command.legality import (
+    CommandLegalityError,
+    command_events_for_attribution,
+)
 from multigent.verifier_tool.protocol.assertion.axi import (
     axi_lane_mask,
     axi_transfer_windows,
@@ -20,6 +27,46 @@ from multigent.verifier_tool.pool.role_pool.standard_protocols import (
 
 class ProtocolAdapterError(AssertionError):
     """Machine-readable interface roles do not form a usable protocol adapter."""
+
+
+def render_io_decoder_guidance(architecture: Mapping[str, Any]) -> str:
+    objects = [str(obj['name']) for obj in architecture.get('data_objects', [])
+               if obj.get('serialization', {}).get('kind') == 'llm_extension']
+    if not objects:
+        return ''
+    return '''EXPLICIT CONTRACT-LOCAL I/O DECODERS
+These data objects have non-code-owned serialization: ''' + repr(objects) + '''.
+For ready_valid objects, declare in each owning test module:
+OPERATION_IO_DECODERS = [{"operation": "<exact operation name>",
+    "data_object": "<exact object name>", "decoder": "decode_values"}]
+Use one record for EACH affected input and output. Import the named function
+into that test module if its implementation lives in a reference helper.
+
+def decode_values(events, binding, dimensions):
+    # Wiring illustration ONLY: two signed six-bit lanes in a 16-bit word.
+    # Replace this encoding/order with the actual frozen contract, not this example.
+    values = []
+    for event in events:
+        for shift in (0, 6):
+            raw = (event["payload"] >> shift) & 63
+            values.append(raw - 64 if raw & 32 else raw)
+    return {"values": values, "consumed_events": len(events)}
+
+The code-owned monitor supplies immutable actual accepted events, binding metadata
+and dimension extents. No DUT handle, planned stimulus or golden output is passed.
+Decode every event, including padding/order rules; never substitute the planned
+values or omit extra traffic. Return logical integers, not encoded words, solver
+objects or bin labels. All consumed events must be accounted for. The runtime
+checks supplied inputs and observed outputs against independently captured decoded
+values; expected values still come from your independent golden. Arithmetic stays
+LLM-owned for classifier_profile=llm_extension; never call the catalog numerical model
+for that profile. Decoder semantics still require review, not automatic trust.
+This event-decoder ABI covers ready_valid transport only. For native memory or
+public-trace layouts, implement and register a VERIFIER_COMPONENTS observation
+adapter via OPERATION_IO_ADAPTERS as described in the supplied component guide.
+Keep all compatible drivers/monitors and decoders; do not invent handshakes.
+Omitting a needed decoder is a repairable implementation gap, not permission to
+change the frozen serialization or weaken the check.'''
 
 
 class ReadyValidCaptureAdapter:
@@ -48,13 +95,19 @@ class ReadyValidCaptureAdapter:
                     f"ready_valid channel {name!r} needs one valid and one ready role"
                 )
             payloads = role_items.get("payload", [])
-            if len(payloads) > 1:
-                raise ProtocolAdapterError(
-                    f"ready_valid channel {name!r} has multiple payload signals"
-                )
             fields: dict[str, Mapping[str, Any]] = {}
-            if payloads:
+            if len(payloads) == 1:
                 fields["payload"] = payloads[0]
+            elif payloads:
+                # A compound transaction (address + data, for example) has no
+                # implicit scalar arithmetic value. Preserve every exact field
+                # in the accepted event rather than rejecting the transport or
+                # silently choosing one operand as the primary payload.
+                for item in payloads:
+                    field = str(item.get("name", ""))
+                    if not field or field in fields:
+                        raise ProtocolAdapterError(f"duplicate or empty payload field in {name!r}")
+                    fields[field] = item
             for role in ("last", "keep", "strb", "transaction_id", "metadata"):
                 items = role_items.get(role, [])
                 if len(items) == 1:
@@ -70,7 +123,7 @@ class ReadyValidCaptureAdapter:
                 "kind": name,
                 "protocol_group": "contract_ready_valid",
                 "fields": fields,
-                "primary_field": "payload" if payloads else None,
+                "primary_field": "payload" if len(payloads) == 1 else None,
             }
         standard = compile_standard_protocol_plan(interface)
         for group in standard.get("groups", []):
@@ -104,6 +157,89 @@ class ReadyValidCaptureAdapter:
                 }
         self.values: dict[str, list[int]] = {}
         self.events: dict[str, list[dict[str, Any]]] = {}
+        self.io_decoders: dict[tuple[str, str], Any] = {}
+
+    def bind_io_decoders(self, module_globals: Mapping[str, Any]) -> None:
+        """Bind explicit contract-local codecs; never infer a layout from prose.
+
+        A decoder sees immutable captured events and contract metadata, never a
+        DUT handle, planned stimulus or expected output. Its semantics remain
+        LLM-owned and reviewable, just like a custom operation observer.
+        """
+        self.io_decoders.clear()
+        declarations = module_globals.get('OPERATION_IO_DECODERS', [])
+        if not isinstance(declarations, list):
+            raise ProtocolAdapterError('OPERATION_IO_DECODERS must be a list of operation/data_object/decoder records')
+        metadata = module_globals.get('CONTRACT_OPERATION_METADATA', {})
+        bindings = {(str(op['operation_name']), str(b['data_object'])): b
+                    for op in metadata.get('operations', [])
+                    for b in [*op.get('inputs', []), *op.get('outputs', [])]}
+        for declaration in declarations:
+            if not isinstance(declaration, Mapping) or set(declaration) != {'operation', 'data_object', 'decoder'}:
+                raise ProtocolAdapterError('Each OPERATION_IO_DECODERS record needs exactly operation, data_object, decoder')
+            if any(not isinstance(value, str) or not value for value in declaration.values()):
+                raise ProtocolAdapterError('I/O decoder names must be nonempty strings')
+            key = (declaration['operation'], declaration['data_object'])
+            binding = bindings.get(key)
+            if binding is None or binding.get('serialization', {}).get('kind') != 'llm_extension':
+                raise ProtocolAdapterError(f'I/O decoder {key!r} must target a declared llm_extension serialization, never override a code-owned layout')
+            function = module_globals.get(declaration['decoder'])
+            if not callable(function) or inspect.iscoroutinefunction(function):
+                raise ProtocolAdapterError('I/O decoder must name a synchronous function(events, binding, dimensions)')
+            parameters = list(inspect.signature(function).parameters.values())
+            if len(parameters) != 3 or any(p.kind not in {p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD}
+                                           or p.default is not p.empty for p in parameters):
+                raise ProtocolAdapterError('I/O decoder needs exactly three positional parameters without defaults')
+            if key in self.io_decoders:
+                raise ProtocolAdapterError(f'Duplicate I/O decoder for {key!r}')
+            self.io_decoders[key] = function
+
+    def _decode_extension(self, operation: Mapping[str, Any], binding: Mapping[str, Any]) -> list[int]:
+        from multigent.verifier_tool.operation.assertion.comparison import logical_integer_values
+
+        key = (str(operation['operation_name']), str(binding['data_object']))
+        if binding.get('protocol_profile') != 'ready_valid':
+            raise ProtocolAdapterError(
+                f'{key!r}: contract-local event decoders require ready_valid; '
+                'OPERATION_IO_DECODERS cannot supply that missing transport capture path. '
+                'Implement an operation_observation_adapter_v1 component in VERIFIER_COMPONENTS '
+                'and register this exact operation/data_object in OPERATION_IO_ADAPTERS. '
+                'Decode immutable code-owned public observations with compatible drivers and monitors. '
+                'Do not invent handshakes or substitute planned inputs.'
+            )
+        decoder = self.io_decoders.get(key)
+        if decoder is None:
+            raise ProtocolAdapterError(
+                f'{key!r}: llm_extension serialization needs OPERATION_IO_DECODERS = '
+                '[{"operation": "<exact name>", "data_object": "<exact object>", '
+                '"decoder": "decode_name"}]. Define synchronous decode_name(events, binding, dimensions); '
+                'return {"values": <decoded logical integers>, "consumed_events": len(events)}. '
+                'Decode every captured public transfer in contract order; no layout inference or planned-value fallback.')
+        def readonly(value):
+            if isinstance(value, Mapping):
+                return MappingProxyType({k: readonly(v) for k, v in value.items()})
+            if isinstance(value, (tuple, list)):
+                return tuple(readonly(v) for v in value)
+            return value
+
+        events = self.events.get(str(binding['channel']), [])
+        decoded = decoder(readonly(deepcopy(events)), readonly(deepcopy(binding)),
+                          readonly(deepcopy(operation.get('dimensions', {}))))
+        if not isinstance(decoded, Mapping) or set(decoded) != {'values', 'consumed_events'}:
+            raise ProtocolAdapterError('I/O decoder must return exactly values and consumed_events')
+        if type(decoded['consumed_events']) is not int or decoded['consumed_events'] != len(events):
+            raise ProtocolAdapterError('I/O decoder must account for every captured transfer, including extra traffic')
+        values = logical_integer_values(decoded['values'])
+        if values and not events:
+            raise ProtocolAdapterError('I/O decoder cannot invent values without captured transfers')
+        dtype = binding.get('data_type', {})
+        width = dtype.get('width_bits')
+        if type(width) is int and width > 0:
+            signed = bool(dtype.get('signed'))
+            low, high = (-(1 << (width-1)), (1 << (width-1))-1) if signed else (0, (1 << width)-1)
+            if any(not low <= value <= high for value in values):
+                raise ProtocolAdapterError('Decoded I/O values exceed the declared data type')
+        return values
 
     def reset(self) -> None:
         self.values.clear()
@@ -175,10 +311,16 @@ class ReadyValidCaptureAdapter:
         commands = list(operation.get("lifecycle", {}).get("job_accept_channels", []))
         if len(commands) != 1:
             raise ProtocolAdapterError("memory operation needs one command channel")
-        events = self.events.get(str(commands[0].get("channel", "")), [])
+        command = commands[0]
+        try:
+            events = command_events_for_attribution(
+                command, self.events.get(str(command.get("channel", "")), []),
+            )
+        except CommandLegalityError as exc:
+            raise ProtocolAdapterError(str(exc)) from exc
         if len(events) != 1:
             raise ProtocolAdapterError(
-                f"memory operation needs exactly one accepted command, found {len(events)}"
+                f"memory operation needs exactly one job-eligible accepted command, found {len(events)}"
             )
         return events[0]
 
@@ -718,9 +860,13 @@ class ReadyValidCaptureAdapter:
     ) -> dict[str, list[int]]:
         """Return captured input objects for one operation without guessing names."""
 
-        self._validate_serialization(operation_metadata.get("inputs", []))
+        self._validate_serialization([b for b in operation_metadata.get('inputs', [])
+                                      if b.get('serialization', {}).get('kind') != 'llm_extension'])
         result: dict[str, list[int]] = {}
         for binding in operation_metadata.get("inputs", []):
+            if binding.get('serialization', {}).get('kind') == 'llm_extension':
+                result[str(binding['data_object'])] = self._decode_extension(operation_metadata, binding)
+                continue
             if binding.get("protocol_profile") in {"axi4_lite", "axi4", "custom_mmio"}:
                 return self._consume_memory_objects(operation_metadata, "input", planned_inputs)
             channel = str(binding.get("channel", ""))
@@ -734,9 +880,13 @@ class ReadyValidCaptureAdapter:
     ) -> dict[str, list[int]]:
         """Return role-bound accepted output objects without trusting TB values."""
 
-        self._validate_serialization(operation_metadata.get("outputs", []))
+        self._validate_serialization([b for b in operation_metadata.get('outputs', [])
+                                      if b.get('serialization', {}).get('kind') != 'llm_extension'])
         result: dict[str, list[int]] = {}
         for binding in operation_metadata.get("outputs", []):
+            if binding.get('serialization', {}).get('kind') == 'llm_extension':
+                result[str(binding['data_object'])] = self._decode_extension(operation_metadata, binding)
+                continue
             if binding.get("protocol_profile") in {"axi4_lite", "axi4", "custom_mmio"}:
                 return self._consume_memory_objects(operation_metadata, "output")
             channel = str(binding.get("channel", ""))

@@ -1,0 +1,8 @@
+id: check.mode_dependent_lane_layout
+domains: [operation]
+query: 'mode.{0,23}(lane|bank|packing|layout)|masked lane|lane.{0,18}selector|bank.{0,23}(layout|stride|mapping)|operand alias'
+source_designs: [eltwise_layer, banked_bf16_elementwise]
+applies_when: The selected operation mode changes lane mapping, active masks, operand aliases, or bank serialization.
+check: Bind the mode from the accepted command. Compute the logical result independently, then apply the contract lane map and qualifiers to compare actual public lanes. Check preserve, clear, and suppress behavior for masked lanes as specified.
+stimulus: Use nonuniform operands across lanes and across a bank boundary. Choose data that differs when a lane is swapped or an operand alias or mask is applied in the wrong mode.
+limit: Compare only observable, contract-qualified lanes. A numerical mismatch alone does not distinguish a wrong map from a wrong operation.

@@ -1,0 +1,32 @@
+standard: AMBA AXI4-Stream
+specification: ARM IHI 0051
+channels:
+  stream:
+    required_fields: []
+    optional_fields: [data, strb, keep, last, id, dest, user]
+    optional_roles: [ready]
+    effective_defaults:
+      ready: 1
+      keep: all_data_bytes
+      strb: effective_keep
+      id: 0
+      dest: 0
+      user: 0
+channel_sets:
+  stream: [stream]
+rules:
+  - standard_signal_widths
+  - valid_low_during_reset
+  - keep_and_strobe_width_match_data_bytes
+  - strobe_is_subset_of_keep
+  - packet_state_is_tracked_per_stream_key
+  - continuous_packet_constraints_when_declared
+coverage:
+  - handshake_states
+  - stall_stability
+  - handshake_arrival_order
+  - axis_packet_length
+  - axis_keep_pattern
+  - axis_stall_position
+  - axis_back_to_back_packets
+  - axis_sideband_partition

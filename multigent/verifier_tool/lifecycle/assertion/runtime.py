@@ -8,17 +8,13 @@ from multigent.verifier_tool.feature_plan import build_lifecycle_feature_plan
 from multigent.verifier_tool.pool.feature_plans.compiler import (
     compile_assertion_feature_plan,
 )
-from multigent.verifier_tool.pool.lifecycle_policy_pool import (
-    policy_extension_request,
-)
 
 from .assertion_checkers import (
     check_lifecycle_operations,
-    check_reset_outputs,
     finalize_lifecycle_checker_state,
-    is_lifecycle_reset_active,
 )
-from .control_plane_sequence_tracker import advance_control_plane_sequence
+from ..components.control_plane_sequence.tracker import advance_control_plane_sequence
+from ..components.reset.assertion import apply_reset_sample
 
 
 def build_lifecycle_assertion_plan(
@@ -61,58 +57,7 @@ def check_lifecycle_assertions(
 ) -> None:
     """Run the selected lifecycle assertion checkers for one sampled cycle."""
 
-    if is_lifecycle_reset_active(snapshot, plan.get("reset", {})):
-        # Reset-only rising-edge snapshots clear temporal state but do not
-        # represent another sampled DUT output cycle.
-        has_output_sample = any(
-            signal in snapshot for signal in plan.get("reset_outputs", {})
-        )
-        active_samples = int(state.get("_reset_active_samples", 0)) + int(has_output_sample)
-        state["_reset_active_samples"] = active_samples
-        if has_output_sample and active_samples > int(plan.get("reset", {}).get("settle_cycles", 0)):
-            check_reset_outputs(snapshot, plan.get("reset_outputs", {}))
-        # Built-in ``abort_inflight`` owns the normal state-clear transition.
-        # A contract-local reset_behavior extension must not silently inherit
-        # that assumption: preserve its per-operation job state so the exact
-        # extension checker remains the only authority on in-flight work.
-        # Status pulse history is a separate, built-in reset boundary and is
-        # restarted so samples on opposite sides of reset are not treated as
-        # consecutive pulse cycles.
-        operation_state = state.get("operations", {})
-        preserved: dict[str, dict[str, Any]] = {}
-        aborted_operations: set[str] = set()
-        if isinstance(operation_state, Mapping):
-            for operation in plan.get("operations", []):
-                if not isinstance(operation, Mapping):
-                    continue
-                name = str(operation.get("operation_name", ""))
-                current = operation_state.get(name)
-                enabled = set(plan.get("enabled_by_operation", {}).get(name, ()))
-                if (
-                    name
-                    and isinstance(current, Mapping)
-                    and current.get("active")
-                    and "reset_aborts_pending_job" in enabled
-                    and operation.get("policy", {}).get("reset_behavior")
-                    == "abort_inflight"
-                ):
-                    aborted_operations.add(name)
-                reset_behavior = operation.get("policy", {}).get("reset_behavior")
-                if policy_extension_request(reset_behavior) is None:
-                    continue
-                if not name or not isinstance(current, Mapping):
-                    continue
-                preserved[name] = dict(current)
-                preserved[name]["previous_completion"] = 0
-                preserved[name]["previous_error"] = 0
-                preserved[name]["error_seen"] = False
-        state.clear()
-        state["_reset_active_samples"] = active_samples
-        state["reset_seen"] = True
-        if aborted_operations:
-            state["_reset_aborted_operations"] = tuple(sorted(aborted_operations))
-        if preserved:
-            state["operations"] = preserved
+    if apply_reset_sample(snapshot, plan, state):
         return
 
     state.pop("_reset_active_samples", None)

@@ -1,5 +1,11 @@
 # Stimulus — Operation Domain
 
+For a supported profile, start with `generate_canonical_stimulus_suite` for
+a campaign, `generate_canonical_stimulus_for_bin` for one predicate, or
+`evaluate_canonical_operation` for the expected output from logical inputs.
+Use the [component map](../README.md) to find the model and the
+[solver DAG](solver_dag.py) for an authored operation.
+
 This is the `operation` leg of the three-domain stimulus taxonomy described in
 [`../README.md`](../README.md) and [`../../README.md`](../../README.md). It is
 the canonical, code-owned directed/randomized vector generator and golden-model
@@ -29,6 +35,23 @@ private helpers; it does not replace it.
 
 - `__init__.py` — re-exports the public names below.
 - `stimulus_generator.py` — public generation/evaluation dispatch and existing arithmetic models.
+- `solver_dag.py` — executes a Verifier-authored native Z3 DAG, extracts per-bin
+  input assignments and requires independent concrete replay before returning
+  logical stimulus. The LLM writes the stages, legality constraints and exact
+  predicates; arbitrary Python is not automatically translated. The same exact
+  predicates can classify accepted inputs after independent DUT-output checking.
+  Neither a solver witness nor a pure replay records runtime coverage.
+
+The public `record_operation_solver_result(operation, point, bin_name, result)`
+API (from `multigent.verifier_tool`, called inside an active `@contract_coverage`
+test) attaches an actual `SolverTargetResult` to an existing coverage bin.
+Use the result of `dag.generate(...)`, whose `witness` status includes concrete
+legality/target replay. The runtime saves it in `solver_reachability`; it does
+not increment coverage. Stimulus closure trusts such a legal SAT witness as
+reachability evidence and uses simulation to diagnose serialization, transfers,
+timing and sampling when the target remains unhit. Model/contract discrepancies
+still need explicit evidence. Subset UNSAT, unknown and timeout remain unresolved;
+an unhit runtime bin does not invalidate a mathematical SAT result.
 - `structured.py` — bounded geometry/row constructors, seeded random inputs and
   discriminating jobs for indexed block contraction and fixed-point softmax.
 
@@ -36,6 +59,12 @@ The structured profiles use deterministic constructive witnesses, not Z3.
 Every witness is independently reclassified. Only a geometry/domain proof can
 exclude a bin; a constructor that fails to find one reports
 `generation_inconclusive`. The existing Z3-based profiles remain unchanged.
+New LLM-owned numerical bins are solver-first, including when the coarse
+contract uses `classifier_profile: llm_extension`. Only a justified semantic
+representation gap goes to a separate generator/validation path. See
+[`../../extensions/README.md`](../../extensions/README.md#solver-first-operation-authoring)
+for the explicit DAG API, model scopes and fallback records. This does not
+retroactively change existing profile implementations or historical candidates.
 
 ## `__init__.py`
 
@@ -244,7 +273,7 @@ Raises `unsupported_known_feature` (translated from the shared walk's
 **Who calls it.** This is the GEMM oracle used wherever a "what should the DUT
 have produced" answer is needed for a code-owned job.
 `multigent/verifier_tool/orchestration/runtime.py`'s
-`InterfaceCoverageTracker.sample_operation` calls it
+`InterfaceCoverageTracker.record_stimulus` calls it
 directly on the values *actually accepted* by the DUT (`accepted_stimulus`,
 not whatever the TB claims it drove) to compute a `trusted_expected` result
 and cross-check it against the checked job's claimed expected/observed pair —
@@ -252,11 +281,7 @@ the coverage domain does not trust a Verifier-authored expected value for a
 code-owned concept, it recomputes the truth itself from this function. Inside
 this file it is also called by `_case`, `generate_random_canonical_stimuli`,
 and `generate_canonical_discriminating_stimuli` to self-check every vector
-before returning it. It is exercised directly by
-`multigent/verifier_tool/tool_regression/unit/test_canonical_operation.py`,
-`multigent/verifier_tool/tool_regression/unit/test_operation_feature_groups.py`, and
-`multigent/verifier_tool/tool_regression/unit/test_operation_arithmetic_metadata.py` as the GEMM reference
-oracle.
+before returning it.
 
 ### `generate_canonical_stimulus_for_bin(operation_metadata, concept, bin_name, *, operation_name=None) -> dict[str, Any]`
 
@@ -286,11 +311,7 @@ Likewise, when bias is **after** ReLU, the activation witness targets the
 unbiased dot product, not `dot+bias`; otherwise a nominal negative-region
 vector can actually enter ReLU as zero.
 It does not assume raw reduction values `-1/0/+1` still have those meanings
-after quantization. The `ReLU → bias` ordering has no generated-TB/RTL
-fault-fix evidence recorded in the current executable qualification ledger
-([`../../tool_regression/qualification/ledger.json`](../../tool_regression/qualification/ledger.json));
-the DAG-order behavior itself is exercised by unit tests such as
-`multigent/verifier_tool/tool_regression/unit/test_operation_arithmetic_metadata.py`.
+after quantization.
 
 **Who calls it.** Embedded directly into every generated cocotb testbench:
 `multigent/verifier_tool/orchestration/instrumentation.py` imports it through the
@@ -300,9 +321,7 @@ concept, bin_name)`, that closes over the embedded `CONTRACT_OPERATION_METADATA`
 literal — that wrapper, not this function's real name, is what
 Verifier-authored `llm_extension` test code actually calls inside a generated
 TB. Also called in a loop, once per declared bin of every supported concept,
-by `generate_canonical_stimulus_suite` below, and directly by
-`multigent/verifier_tool/tool_regression/unit/test_canonical_operation.py` and
-`multigent/verifier_tool/tool_regression/unit/test_operation_feature_groups.py`.
+by `generate_canonical_stimulus_suite` below.
 
 ### `generate_random_canonical_stimuli(operation_metadata, count, *, operation_name=None, seed=0) -> list[dict[str, Any]]`
 
@@ -323,8 +342,7 @@ from its own `randomized_count` argument — itself sourced from
 `CONTRACT_AUTOMATIC_CAMPAIGN_CONFIG['randomized_transactions_minimum']`, which
 is threaded all the way from
 `context["verification_policy"]["randomized_transactions_minimum"]` in
-`multigent/agents/verifier.py`. Directly unit-tested in
-`multigent/verifier_tool/tool_regression/unit/test_canonical_operation.py`.
+`multigent/agents/verifier.py`.
 
 ### `generate_canonical_discriminating_stimuli(operation_metadata, *, operation_name=None) -> list[dict[str, Any]]`
 
@@ -363,9 +381,7 @@ the one production call site: for every non-`llm_extension` operation it
 builds `cases = [*suite["directed"], *suite["qualification"],
 *suite["randomized"]]` and treats any `exceptions` entry whose `code` is not
 `"unreachable"` as a hard `AutomaticCampaignError` that aborts the whole
-campaign. Also directly tested in
-`multigent/verifier_tool/tool_regression/unit/test_operation_feature_groups.py` and
-`multigent/verifier_tool/tool_regression/unit/test_canonical_operation.py`.
+campaign.
 
 ### `reachable_canonical_bins_for_concept(operation_metadata, concept) -> list[dict[str, Any]] | None`
 
@@ -377,9 +393,7 @@ explicitly defers to `canonical_bin_dispositions` "when the reason for
 exclusion matters."
 
 **Who calls it.** No non-test caller exists in this repository outside the
-re-export chain (`../__init__.py`, `verifier_tool/__init__.py`). Used directly
-by `multigent/verifier_tool/tool_regression/unit/test_canonical_operation.py` to enumerate the bins a
-contract fixture expects to be reachable.
+re-export chain (`../__init__.py`, `verifier_tool/__init__.py`).
 
 ### `canonical_bin_dispositions(operation_metadata, concept) -> list[dict[str, Any]] | None`
 

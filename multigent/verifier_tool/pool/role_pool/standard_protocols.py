@@ -15,6 +15,9 @@ from typing import Any, Mapping
 
 import yaml
 
+from ...protocol.catalog_sources import load_protocol_fragment
+from ...protocol.contracts import AXI_CONTRACTS
+
 
 STANDARD_PROTOCOL_CATALOG_PATH = Path(__file__).with_name("standard_protocols.yaml")
 STANDARD_PROFILES = frozenset({"axi4", "axi4_lite", "axi4_stream", "custom_mmio"})
@@ -48,22 +51,6 @@ _FIELD_SEMANTICS = {
     "qos": {"priority"},
     "user": {"user_metadata"},
 }
-_FIXED_FIELD_WIDTHS = {
-    "axi4": {
-        "len": 8,
-        "size": 3,
-        "burst": 2,
-        "lock": 1,
-        "cache": 4,
-        "prot": 3,
-        "qos": 4,
-        "region": 4,
-        "resp": 2,
-        "last": 1,
-    },
-    "axi4_lite": {"prot": 3, "resp": 2},
-    "axi4_stream": {"last": 1},
-}
 
 
 def standard_field_width(
@@ -81,20 +68,16 @@ def standard_field_width(
     explicitly; every ordinary AXI4 contract keeps the strict one-bit rule.
     """
 
-    expected = _FIXED_FIELD_WIDTHS.get(profile, {}).get(field)
-    field_metadata = (
-        channel.get("field_metadata", {}).get(field, {})
-        if isinstance(channel, Mapping)
-        else {}
-    )
-    if (
-        profile == "axi4"
-        and field == "lock"
-        and isinstance(field_metadata, Mapping)
-        and field_metadata.get("physical_encoding") == "legacy_hls_2bit"
-    ):
-        return 2
-    return expected
+    component = AXI_CONTRACTS.get(profile)
+    if component is None:
+        return None
+    resolver = getattr(component, "configured_field_width", None)
+    if resolver is not None:
+        metadata = channel.get("field_metadata", {}).get(field, {}) if isinstance(channel, Mapping) else {}
+        return resolver(field, metadata)
+    return component.FIXED_FIELD_WIDTHS.get(field)
+
+
 _TAG_VALUE = re.compile(
     r"(?:^|[\s,;])(?P<key>protocol_group|protocol_channel|protocol_field)="
     r"(?P<value>[A-Za-z0-9_]+)(?=$|[\s,;])"
@@ -110,6 +93,12 @@ def load_standard_protocol_catalog() -> dict[str, Any]:
     raw = yaml.safe_load(STANDARD_PROTOCOL_CATALOG_PATH.read_text(encoding="utf-8"))
     if not isinstance(raw, dict) or not isinstance(raw.get("profiles"), dict):
         raise ValueError("standard_protocols.yaml must contain profiles")
+    profiles = raw["profiles"]
+    for name, spec in profiles.items():
+        if isinstance(spec, dict) and "include" in spec:
+            if set(spec) != {"include"} or not isinstance(spec["include"], str):
+                raise ValueError(f"Invalid standard protocol include for {name!r}")
+            profiles[name] = load_protocol_fragment(spec["include"])
     for profile_name in STANDARD_PROFILES:
         profile = raw["profiles"].get(profile_name)
         if not isinstance(profile, dict) or not isinstance(profile.get("channels"), dict):
@@ -140,6 +129,7 @@ def render_standard_protocol_metadata_format() -> str:
         "- current schema adapter: signal semantic text uses protocol_field=<value>",
         "- current schema adapter: channel metadata may use protocol_capability.<key>=<value>",
         "- bounded value sets use |, for example protocol_capability.write_strobe_bins=full",
+        "- axi4_stream packet_length_multiple is a positive integer constraining accepted transfers in each complete packet; aborted partial packets do not qualify",
         "- valid/ready remain ordinary signal roles and do not need protocol_field",
         "- no signal or channel name is interpreted",
     ]
@@ -432,19 +422,9 @@ def _signal_binding(
                 f"not {channel_name}.{field}"
             )
             continue
-        if widths.get(field) != 2:
-            errors.append(
-                f"standard field {channel_name}.{field} legacy_hls_2bit must be two bits"
-            )
-        if metadata.get("logical_bit") != 0:
-            errors.append(
-                f"standard field {channel_name}.{field} legacy_hls_2bit requires logical_bit=0"
-            )
-        if metadata.get("reserved_zero_bits") != [1]:
-            errors.append(
-                f"standard field {channel_name}.{field} legacy_hls_2bit requires "
-                "reserved_zero_bits=[1]"
-            )
+        AXI_CONTRACTS["axi4"].validate_physical_lock(
+            channel_name, field, widths.get(field), metadata, errors
+        )
     return {
         "name": channel_name,
         "direction": str(channel.get("direction", "")),
@@ -469,36 +449,14 @@ def _signal_binding(
 
 def _validate_widths(profile: str, group: Mapping[str, Any], errors: list[str]) -> None:
     channels = group["channels"]
+    component = AXI_CONTRACTS.get(profile)
     data_bindings = [
         channel for channel in channels.values() if channel["kind"] in {"write_data", "read_data", "stream"}
     ]
     for channel in data_bindings:
         data_width = channel["widths"].get("data")
-        if data_width is not None:
-            invalid_memory_width = (
-                profile in {"axi4", "axi4_lite"}
-                and (
-                    data_width < 8
-                    or data_width > 1024
-                    or data_width % 8
-                    or data_width & (data_width - 1)
-                )
-            )
-            invalid_stream_width = profile == "axi4_stream" and (
-                data_width <= 0 or data_width % 8
-            )
-            if invalid_memory_width:
-                errors.append(
-                    f"{profile} group {group['name']!r} data width must be a power-of-two byte width from 8 to 1024, got {data_width}"
-                )
-            elif invalid_stream_width:
-                errors.append(
-                    f"AXI4-Stream group {group['name']!r} TDATA width must contain an integer number of bytes, got {data_width}"
-                )
-        if profile == "axi4_lite" and data_width is not None and data_width not in {32, 64}:
-            errors.append(
-                f"AXI4-Lite group {group['name']!r} data width must be 32 or 64, got {data_width}"
-            )
+        if component is not None and data_width is not None:
+            errors.extend(component.data_width_errors(group["name"], data_width))
         for mask in ("strb", "keep"):
             mask_width = channel["widths"].get(mask)
             if data_width is not None and mask_width is not None and mask_width * 8 != data_width:
@@ -507,7 +465,7 @@ def _validate_widths(profile: str, group: Mapping[str, Any], errors: list[str]) 
                     f"{mask_width} must equal data bytes {data_width // 8}"
                 )
     for channel in group["channels"].values():
-        for field in _FIXED_FIELD_WIDTHS.get(profile, {}):
+        for field in component.FIXED_FIELD_WIDTHS if component is not None else ():
             expected = standard_field_width(profile, group, field, channel=channel)
             actual = channel["widths"].get(field)
             if actual is not None and actual != expected:
@@ -515,18 +473,6 @@ def _validate_widths(profile: str, group: Mapping[str, Any], errors: list[str]) 
                     f"{profile} group {group['name']!r} field {channel['kind']}.{field} "
                     f"must be {expected} bits, got {actual}"
                 )
-    write_width = group["channels"].get("write_data", {}).get("widths", {}).get("data")
-    read_width = group["channels"].get("read_data", {}).get("widths", {}).get("data")
-    if profile in {"axi4", "axi4_lite"} and None not in {write_width, read_width} and write_width != read_width:
-        errors.append(
-            f"{profile} group {group['name']!r} write/read data widths must match"
-        )
-    if profile == "axi4_stream":
-        stream_fields = group["channels"].get("stream", {}).get("fields", {})
-        if ({"keep", "strb"} & set(stream_fields)) and "data" not in stream_fields:
-            errors.append(
-                f"AXI4-Stream group {group['name']!r} requires data when keep or strb is mapped"
-            )
 
 
 def compile_standard_protocol_plan(
@@ -639,62 +585,8 @@ def compile_standard_protocol_plan(
         }
         _validate_widths(profile, group, errors)
 
-        if profile == "axi4":
-            aw_channel = compiled_channels.get("write_address", {})
-            b_channel = compiled_channels.get("write_response", {})
-            ar_channel = compiled_channels.get("read_address", {})
-            r_channel = compiled_channels.get("read_data", {})
-            aw = aw_channel.get("fields", {})
-            b = b_channel.get("fields", {})
-            ar = ar_channel.get("fields", {})
-            r = r_channel.get("fields", {})
-            if bool(aw.get("id")) != bool(b.get("id")):
-                errors.append(f"AXI4 group {group_name!r} must map AWID and BID together")
-            if bool(ar.get("id")) != bool(r.get("id")):
-                errors.append(f"AXI4 group {group_name!r} must map ARID and RID together")
-            for label, first, second in (
-                ("AWID/BID", aw_channel, b_channel),
-                ("ARID/RID", ar_channel, r_channel),
-            ):
-                first_width = first.get("widths", {}).get("id")
-                second_width = second.get("widths", {}).get("id")
-                if None not in {first_width, second_width} and first_width != second_width:
-                    errors.append(
-                        f"AXI4 group {group_name!r} {label} widths must match"
-                    )
-            awaddr_width = aw_channel.get("widths", {}).get("addr")
-            araddr_width = ar_channel.get("widths", {}).get("addr")
-            if None not in {awaddr_width, araddr_width} and awaddr_width != araddr_width:
-                errors.append(
-                    f"AXI4 group {group_name!r} AWADDR/ARADDR widths must match"
-                )
-        elif profile == "axi4_lite":
-            aw_channel = compiled_channels.get("write_address", {})
-            b_channel = compiled_channels.get("write_response", {})
-            ar_channel = compiled_channels.get("read_address", {})
-            r_channel = compiled_channels.get("read_data", {})
-            awaddr_width = aw_channel.get("widths", {}).get("addr")
-            araddr_width = ar_channel.get("widths", {}).get("addr")
-            if None not in {awaddr_width, araddr_width} and awaddr_width != araddr_width:
-                errors.append(
-                    f"AXI4-Lite group {group_name!r} AWADDR/ARADDR widths must match"
-                )
-            for label, request, response in (
-                ("AWID/BID", aw_channel, b_channel),
-                ("ARID/RID", ar_channel, r_channel),
-            ):
-                request_id = request.get("fields", {}).get("id")
-                response_id = response.get("fields", {}).get("id")
-                if bool(request_id) != bool(response_id):
-                    errors.append(
-                        f"AXI4-Lite group {group_name!r} must map optional {label} together"
-                    )
-                request_width = request.get("widths", {}).get("id")
-                response_width = response.get("widths", {}).get("id")
-                if None not in {request_width, response_width} and request_width != response_width:
-                    errors.append(
-                        f"AXI4-Lite group {group_name!r} optional {label} widths must match"
-                    )
+        if component := AXI_CONTRACTS.get(profile):
+            component.validate_group(group, errors)
         result_groups.append(group)
 
     if errors and require_complete:

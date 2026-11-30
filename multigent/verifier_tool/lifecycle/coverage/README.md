@@ -1,15 +1,16 @@
 # Coverage: lifecycle domain
 
-This folder builds and samples the **operation-scoped** lifecycle coverage
-obligations: whole-job acceptance/retirement (`job_lifecycle`), reset behavior
-at each distinguishable job phase (`reset_abort_phase`), and post-reset clean
-recovery (`post_reset_purity`). It is the smallest of the three domain folders
-by file count, and deliberately so: five other lifecycle-owned templates
+Start with the lifecycle event you want to measure. A command bin needs an
+accepted command. A recovery bin needs the contract's post-reset behavior.
+[The lifecycle plan](plan.py) creates job-scoped obligations and
+[`LifecycleCoverageMonitor`](runtime.py) records observed job events.
+
+The job-scoped obligations are `job_lifecycle`, `reset_abort_phase`, and
+`post_reset_purity`. Five other lifecycle-owned templates
 (`reset_behavior`, `busy_behavior`, `completion_behavior`, `error_behavior`,
 `command_legality`) are plain per-signal/per-channel templates that get
 **instantiated** by `../../protocol/coverage/plan.py`'s generic matching loop instead (see
-[`../../protocol/coverage/README.md#lifecycle-templates-instantiated-here`](../../protocol/coverage/README.md#lifecycle-templates-instantiated-here)
-and the full table in [`../README.md`](../README.md#obligation-templates-instantiated-vs-sampled)).
+[the protocol coverage plan](../../protocol/coverage/README.md#lifecycle-templates-instantiated-here)).
 This folder's `runtime.py`, however, is the one that *samples* `busy_behavior`
 and `command_legality` at simulation time, alongside its own three
 operation-scoped templates — so read this file together with
@@ -60,7 +61,7 @@ only name here consumed elsewhere, and only from
 `{**raw, "templates": raw["features"]}` — i.e. it renames the YAML's `features:`
 key to `templates` for uniformity with the protocol/operation catalogs, without
 touching `operation_features`/`operation_coverage`. Called by
-`lifecycle_template_names()` below and by `../protocol/plan.py:load_interface_coverage_templates()`
+`lifecycle_template_names()` below and by `../../protocol/coverage/plan.py:load_interface_coverage_templates()`
 (the merge described above).
 
 ### `lifecycle_template_names() -> frozenset[str]`
@@ -123,7 +124,6 @@ Called only by `operation/coverage/plan.py:merge_coverage_plans(interface_plan,
 operation_plan)`, which supplies `interface_plan["interface_contract"]` and
 `operation_plan["operation_metadata"]`. Not called directly by any agent or
 orchestration file — they all reach it transitively through `merge_coverage_plans`.
-Exercised directly in tests by `multigent/verifier_tool/tool_regression/integration/test_lifecycle_automation.py`.
 
 ## `runtime.py`
 
@@ -149,9 +149,10 @@ by `operation_name` for the three operation-scoped templates.
   obligation directly off its bound signal, hitting `active`/`idle`, plus
   `retired` on a high→low edge; (2) for every tracked operation, checks each
   declared `job_accept_channels` entry for a fired transfer, classifies the
-  payload against `legal_values` to hit the matching `command_legality`
-  obligation's `legal`/`illegal` bin, and on a legal command hits
-  `job_lifecycle`'s `accepted`+`active` bins and marks the operation `active`.
+  accepted opcode to hit the matching `command_legality` obligation's
+  `legal`/`illegal` bin. A command must also meet declared pointer rules and
+  job overlap policy to hit `job_lifecycle.accepted`. Sample `job_lifecycle.active`
+  with a bound busy indication or, where busy is unbound, observed job progress.
   For a register-started operation, the same transition comes from the
   resolved control-plane sequence tracker's observed `JOB_START` event;
   (3) counts accepted input/output transfers per declared channel (first

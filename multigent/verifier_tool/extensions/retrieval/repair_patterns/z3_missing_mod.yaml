@@ -1,0 +1,13 @@
+api: z3.Mod
+exception_type: AttributeError
+source_match: call
+detail_pattern: "module 'z3' has no attribute 'Mod'"
+source_designs: [replicated_u16_reduction, reduction_layer, obi_atomic_memory_resolver, obi_atop_flat]
+symptom: The installed z3py module has no Mod attribute.
+applies_when: The failing source calls Mod on the imported z3 module.
+confirm: Resolve the actual import and check the operand sort and the modulus defined by the contract.
+repair: >-
+  For a symbolic Int expression and a positive modulus, use the overloaded
+  percent operator. Preserve the declared arithmetic range and wrap boundary.
+  Check a value at the boundary and another value with a nonzero remainder.
+limit: Bit-vector remainder depends on width and signedness. Select the operation that matches the contract.

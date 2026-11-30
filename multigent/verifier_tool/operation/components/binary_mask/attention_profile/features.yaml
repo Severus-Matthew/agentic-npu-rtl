@@ -1,0 +1,11 @@
+aliases: [attention_mask, masked_attention_score, binary_attention_mask]
+optional_concepts: {}
+baseline_concepts: [dimensions, score_values, mask_values, sparsity_patterns, masked_values, mask_effects]
+starter_bins:
+  dimensions: [fixed_shape]
+  score_values: [zero, positive, negative, minimum, maximum]
+  mask_values: [drop, keep]
+  sparsity_patterns: [empty_row, singleton_row, partial_row, dense_row]
+  masked_values: [zero_masked, positive_masked, negative_masked]
+  mask_effects: [active_score_preserved, inactive_nonzero_zeroed, active_zero_preserved, inactive_positive_zeroed, inactive_negative_zeroed]
+feature_groups: {}

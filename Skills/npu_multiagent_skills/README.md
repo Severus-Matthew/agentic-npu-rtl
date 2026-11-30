@@ -9,7 +9,6 @@ This package contains seven role-specific skills for a LangGraph/Codex-style aut
 - `skills/verifier/` — independent golden model and regression generation
 - `skills/debugger/` — root-cause analysis and repair-plan generation
 - `skills/ppa_judge/` — synthesis/PPA evaluation and optimization planning
-- `skills/experiment_evaluator/` — controlled one-shot vs single-agent vs multi-agent research evaluation
 
 The `project_contract` should be loaded for every agent, followed by that agent's specialized skill.
 

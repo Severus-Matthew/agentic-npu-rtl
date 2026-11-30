@@ -1,0 +1,9 @@
+id: check.live_axi_id_remapping
+evidence: checker_counterexample
+domains: [protocol]
+query: 'axi.{0,32}remap|id namespace|live id|distinct.{0,18}ids|id reuse|id collision|id injectiv|concurrent.{0,18}id'
+source_designs: [axi_id_flat, axi_id_namespace_remapper]
+applies_when: A bridge translates AXI IDs and the contract requires distinct simultaneously live owners to have distinct downstream IDs.
+check: Pair accepted upstream and downstream requests using the contract association. Keep forward and reverse mappings of live owners, with pending transactions per owner and per applicable channel. Match responses in their required per-ID order. Retire exactly at the declared response boundary and release the mapping when its last tracked transaction retires.
+stimulus: Exercise overlapping owners with distinct IDs, reuse of a downstream ID after retirement, repeated transactions under one owner, and a collision while the earlier owner remains active. Derive concurrency coverage from the simultaneous live set and include a legal sequential non-hit.
+limit: Use the contract's owner key, per-channel ID namespaces, terminal handshakes and same-edge retirement/allocation ordering. Allow reuse once the contract releases the mapping.

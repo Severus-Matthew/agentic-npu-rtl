@@ -1,24 +1,67 @@
 # Generated-TB Validation and Bounded Repair
 
+Call `review_verifier_artifacts` on the candidate and frozen context before
+simulation. Structured findings tell the Verifier which artifact or
+obligation to repair. Use [Debugger feedback validation](debugger_feedback.py)
+to ground a simulation-driven referral in actual evidence and approved sources.
+
 This production package contains the deterministic validation gate applied to
 every generated TB and the narrowly scoped metadata-repair primitives used by
 that gate. Public callers use the `multigent.verifier_tool` facade; the concrete
 implementations live in `tb_validation/validator.py` and
 `tb_validation/repair.py`.
 
-Both modules replace what used to be LLM-driven pipeline stages
-(a TB *review* stage, and a metadata *patch* stage) with pure, deterministic
-Python. Neither makes a model call, a network request, a simulator call, or a
-filesystem write — that is a hard design invariant stated in both files'
-module docstrings, not an implementation detail that happens to be true today.
+The validation and patch helpers operate on parsed mappings and source text.
+The pipeline handles artifact persistence and simulator execution. Keep the
+generated code and frozen obligations protected when applying a repair.
+
+## Repair prompt views
+
+Local-patch and complete-source repair prompts use the shared views in
+`prompt_context.py`. They retain all Verifier-authored source, stimulus-intent
+annotations and original line numbers. The generated monitor implementation is
+replaced by blank lines, its actual helper signatures and bound constant names.
+Full original files remain the local patch baseline and validation input.
+Generated matches do not make an editable anchor ambiguous; protected-code edits
+remain rejected.
+
+If runtime evidence repeats the exact coverage feedback already supplied, the
+prompt contains that payload once and a `coverage_feedback_ref`. Distinct failure
+records, differing coverage data, predicates and solver evidence are retained.
+Prompt projection never changes the stored candidate, executable monitor, frozen
+contract, coverage denominator or measured hits.
+
+## Static proof boundaries
+
+API checks use `orchestration/source_origin.py` to resolve explicit imports,
+aliases and lexical shadowing. A familiar function name alone does not prove
+that a call uses a built-in API. Custom helpers, conflicting/rebound imports,
+wildcard imports and unresolved dynamic bindings do not inherit its ABI.
+
+Trace field and event checks follow values from known recorder calls, rather
+than names such as `cycle_trace` or `transaction_trace`. Simple aliases, record
+filters and unambiguous local helper calls can retain that origin. Unknown or
+mixed producers, incomplete helper call graphs and visible record enrichment
+defer closed-schema checks. Custom and built-in recorders can coexist in one
+source file. Candidate code is never executed to resolve an origin.
+
+Scheduling and intent patterns that cannot prove a defect become review notes
+through `static_review.partition_static_findings`, including the supplemental
+execution preflight. An opaque awaited helper may change simulator phase; it
+does not prove a ReadOnly violation. A mutable observation container passed to
+a collector is not automatically a constant stub.
+
+Syntax/import errors, demonstrated built-in API misuse, definite ReadOnly writes
+and proven constant stubs remain blockers. Runtime exceptions and assertions
+still fail execution. Deferred checks and structural approval establish neither
+assertion correctness nor meaningful, reachable coverage. Those require separate
+semantic review; missing runtime hits alone do not prove a coverage defect.
 
 ## `validator.py` — deterministic TB validation
 
 `review_verifier_artifacts(context, candidate, *, validator=None) -> dict` is
-the single integration point (also documented at the very end of the
-top-level [`../README.md`](../README.md): "the single integration point for
-the pre-simulation gate"). It is a drop-in, same-shaped replacement for the
-old LLM review stage:
+the pre-simulation gate. It returns a structured review that the workflow
+can route to the Verifier:
 
 ```python
 {
@@ -123,11 +166,13 @@ patches alike, per its module docstring.
   - A path may be edited at most once per batch — except a repeated `.../-`
     append, which is allowed (multiple new bins/coverpoints in one batch).
   - The leaf segment may never be an identity field
-    (`operation_name`/`family`/`id`/`concept`/`source`/`name` —
+    (`operation_name`/`family`/`id`/`name` —
     `_IDENTITY_FIELDS`): a coverpoint or bin's name/id is permanently frozen
     once created, even to "fix" its meaning — the error message explicitly
     tells the caller to instead edit the sibling `predicate`/`intent` field
     under the same unchanged name.
+    Verifier-authored `source` and `concept` classifications may be corrected;
+    the rebuilt artifact must still satisfy the frozen contract validator.
   - `remove` may only delete one whole `coverpoints`/`bins` list *entry* by
     its selector (never a field beneath one), and is refused if it would leave
     that list empty (a coverpoint always needs ≥1 bin; an operation always
@@ -155,7 +200,3 @@ patches alike, per its module docstring.
   discipline the top-level README's "Verifier may change its executable
   coverpoint definitions without returning a new complete coverage catalog"
   sentence refers to.
-- Both modules are exercised directly by
-  `multigent/verifier_tool/tool_regression/integration/test_deterministic_review.py` (imports from
-  `multigent.verifier_tool.tb_validation.validator` after this reorg) and other
-  verifier-patch tests.

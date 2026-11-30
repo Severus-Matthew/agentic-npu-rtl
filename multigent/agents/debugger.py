@@ -18,6 +18,10 @@ import yaml
 from jsonschema import Draft202012Validator
 
 from multigent.intake.request_builder import WORKSPACE_ROOT
+from multigent.orchestration.stimulus_closure import has_measured_coverage_gap
+from multigent.verifier_tool.tb_validation.debugger_feedback import (
+    findings_from_debugger, verifier_repair_evidence,
+)
 
 from .base import APIAgent, AgentConfig, AgentRuntimeError, SCHEMA_ROOT
 
@@ -110,6 +114,7 @@ class DebuggerAgent(APIAgent):
             "debugger_status": result["status"],
             "diagnosis": result["diagnosis"],
             "repair_plan": result["repair_plan"],
+            "debugger_verifier_findings": result.get("verifier_findings", []),
         }
 
         if result["status"] == "REPAIR_PLAN_READY":
@@ -170,6 +175,8 @@ class DebuggerAgent(APIAgent):
         coverage = cls._load_verification_artifact(
             functional.get("report_path"), verification_dir=verification_dir
         )
+        if coverage is None and functional:
+            coverage = functional
         ledger = cls._load_verification_artifact(
             ledger_summary.get("path"), verification_dir=verification_dir
         )
@@ -180,10 +187,18 @@ class DebuggerAgent(APIAgent):
             "coverage_report": (
                 {
                     "path": functional.get("report_path"),
+                    "status": coverage.get("status"),
                     "assertion_failures": coverage.get("assertion_failures", []),
                     "failure_records": coverage.get("failure_records", []),
                     "last_observed_snapshot": coverage.get("last_observed_snapshot", {}),
                     "operation_sampling": coverage.get("operation_sampling", []),
+                    "coverage_percent": coverage.get("coverage_percent"),
+                    "hit_bins": coverage.get("hit_bins"),
+                    "required_bins": coverage.get("required_bins"),
+                    "missing_bins": coverage.get("missing_bins", []),
+                    "covered_bins": coverage.get("covered_bins", []),
+                    "bin_hits": coverage.get("bin_hits", {}),
+                    "solver_reachability": coverage.get("solver_reachability", []),
                 }
                 if coverage is not None
                 else None
@@ -207,6 +222,8 @@ class DebuggerAgent(APIAgent):
                 "Debugger requires authoritative state['verification_evidence']"
             )
         failure_class = state.get("failure_class")
+        if state.get("verification_status") == "PASS" and has_measured_coverage_gap(state):
+            failure_class = failure_class or "UNKNOWN"
         if not isinstance(failure_class, str) or not failure_class.strip():
             raise AgentRuntimeError("Debugger requires state['failure_class']")
 
@@ -231,7 +248,8 @@ class DebuggerAgent(APIAgent):
         rtl_dir = WORKSPACE_ROOT / "rtl"
         rtl = {
             path.relative_to(rtl_dir).as_posix(): path.read_text(encoding="utf-8")
-            for path in sorted(rtl_dir.rglob("*.sv"))
+            for path in sorted(rtl_dir.rglob("*"))
+            if path.is_file() and path.suffix in {".v", ".sv"}
         }
         if not rtl:
             raise AgentRuntimeError("Debugger requires existing RTL source")
@@ -247,12 +265,14 @@ class DebuggerAgent(APIAgent):
             for path in sorted(tests_dir.glob("*.py"))
         }
 
+        repair_refs = verifier_repair_evidence(evidence.get("cocotb") or {})
         return {
             "user_request": str(state.get("user_request", "")),
             "architecture_version": int(state.get("architecture_version", 0)),
             "repair_iteration": int(state.get("repair_iteration", 0)),
             "failure_class": failure_class,
             "verification_status": str(state.get("verification_status", "")),
+            "stimulus_closure": bounded_evidence(dict(state.get("stimulus_closure") or {})),
             "verification_evidence": bounded_evidence(dict(evidence)),
             "failed_run_artifacts": bounded_evidence(
                 cls._verification_artifact_evidence(evidence)
@@ -261,6 +281,8 @@ class DebuggerAgent(APIAgent):
             "current_rtl": rtl,
             "frozen_reference": reference,
             "frozen_tests": tests,
+            "frozen_operation_coverage": (state.get("verifier_result") or {}).get("operation_coverage", []),
+            "verifier_repair_evidence_refs": [ref for ref in repair_refs if not ref.startswith("bin:")],
             "prior_diagnosis": state.get("diagnosis"),
             "prior_repair_plan": state.get("repair_plan"),
             "history": list(state.get("history", []))[-12:],
@@ -303,13 +325,16 @@ class DebuggerAgent(APIAgent):
         missing = sorted(required - set(context))
         if missing:
             raise AgentRuntimeError(f"Debugger context missing fields: {missing}")
+        closure_handoff = (context.get("stimulus_closure") or {}).get("handed_off") is True
+        passing_gap = context["verification_status"] == "PASS" and has_measured_coverage_gap(context)
         if context["verification_status"] not in {
             "COMPILE_FAILURE",
             "SIMULATION_FAILURE",
             "SIMULATION_TIMEOUT",
-        }:
+            "COVERAGE_FAILURE",
+        } and not passing_gap and not (closure_handoff and context["verification_status"] in {'PASS', 'PENDING'}):
             raise AgentRuntimeError(
-                "Debugger may run only after a deterministic verification failure"
+                "Debugger requires a deterministic verification failure or a measured coverage gap"
             )
         provenance = context["provenance"]
         if not isinstance(provenance, Mapping):
@@ -326,6 +351,9 @@ class DebuggerAgent(APIAgent):
         diagnosis = result["diagnosis"]
         repair_plan = result["repair_plan"]
         status = result["status"]
+        verifier_findings = result.get("verifier_findings", [])
+        if status != "VERIFICATION_REPAIR_REQUIRED" and verifier_findings:
+            raise AgentRuntimeError("Only a Verifier repair may carry verifier_findings")
 
         Draft202012Validator(
             json.loads(DIAGNOSIS_SCHEMA.read_text(encoding="utf-8"))
@@ -340,7 +368,7 @@ class DebuggerAgent(APIAgent):
         unknown = sorted(diagnosed_modules - manifest_modules)
         if unknown:
             raise AgentRuntimeError(f"Debugger diagnosed undeclared modules: {unknown}")
-        if context["failure_class"] not in {"UNKNOWN", "SIMULATION_TIMEOUT"} and str(diagnosis["failure_class"]) != str(context["failure_class"]):
+        if context["failure_class"] not in {"UNKNOWN", "SIMULATION_TIMEOUT", "COVERAGE_MISS"} and str(diagnosis["failure_class"]) != str(context["failure_class"]):
             raise AgentRuntimeError(
                 "Debugger failure_class must preserve deterministic tool classification"
             )
@@ -360,7 +388,7 @@ class DebuggerAgent(APIAgent):
                 )
         root_domain = str(diagnosis["root_cause_domain"])
         root_priority = CAUSE_PRIORITY.index(root_domain) + 1
-        if status != "EVIDENCE_INSUFFICIENT":
+        if status not in {"EVIDENCE_INSUFFICIENT", "COVERAGE_REVIEW_COMPLETE"}:
             if by_domain[root_domain]["assessment"] != "SUPPORTED":
                 raise AgentRuntimeError("Selected Debugger root cause must be SUPPORTED")
             unresolved_higher = [
@@ -375,6 +403,11 @@ class DebuggerAgent(APIAgent):
                 )
 
         if status == "REPAIR_PLAN_READY":
+            closure = context.get("stimulus_closure") or {}
+            if context["verification_status"] == "PASS" or (
+                closure.get('handed_off') and not closure.get('has_functional_failure_evidence')
+            ):
+                raise AgentRuntimeError('Unhit coverage alone cannot authorize an RTL repair; diagnose stimulus, predicate or observation evidence')
             if root_domain != "RTL_DESIGN":
                 raise AgentRuntimeError("RTL repair requires root_cause_domain=RTL_DESIGN")
             if not isinstance(repair_plan, Mapping):
@@ -403,7 +436,7 @@ class DebuggerAgent(APIAgent):
                 raise AgentRuntimeError("Functional RTL repair requires FULL regression")
 
         elif status == "VERIFICATION_REPAIR_REQUIRED":
-            if repair_plan is not None:
+            if repair_plan is not None or diagnosed_modules:
                 raise AgentRuntimeError("Verification repair must not authorize RTL edits")
             if diagnosis["failure_class"] != "TESTBENCH_ERROR" or diagnosis["confidence"] < 0.8:
                 raise AgentRuntimeError("Verification repair requires high-confidence TESTBENCH_ERROR evidence")
@@ -415,6 +448,39 @@ class DebuggerAgent(APIAgent):
                 raise AgentRuntimeError(
                     "Verification repair requires a verifier-owned root-cause domain"
                 )
+            sources = {f"{owner}/{name}": text for owner, files in (
+                ("tests", context["frozen_tests"]), ("reference", context["frozen_reference"])
+            ) for name, text in files.items()}
+            try:
+                findings = findings_from_debugger(
+                    verifier_findings, sources=sources,
+                    simulation=context["verification_evidence"].get("cocotb") or {},
+                    operation_coverage=context.get("frozen_operation_coverage", []),
+                )
+            except ValueError as exc:
+                raise AgentRuntimeError(str(exc)) from exc
+            def supports_root(item):
+                kind = item["target_kind"]
+                if kind == "GOLDEN_MODEL":
+                    return root_domain == "GOLDEN_MODEL"
+                if kind == "CHECKER":
+                    # Protocol/checking infrastructure and operation assertions
+                    # share the CHECKER repair kind. Keep explicit operation IDs
+                    # in the higher-priority assertion domain.
+                    return root_domain == "LLM_OPERATION_ASSERTION" or (
+                        root_domain == "TESTBENCH_INFRASTRUCTURE"
+                        and not (item.get("check_id") or "").startswith("operation.")
+                    )
+                return root_domain == "TESTBENCH_INFRASTRUCTURE"
+
+            if not any(supports_root(item) for item in findings):
+                raise AgentRuntimeError("Verification repair requires a grounded finding for its selected root cause")
+
+        elif status == "COVERAGE_REVIEW_COMPLETE":
+            if context["verification_status"] != "PASS" or not has_measured_coverage_gap(context):
+                raise AgentRuntimeError("Coverage review completion requires a passing run with a measured unhit bin")
+            if repair_plan is not None or diagnosed_modules:
+                raise AgentRuntimeError("Coverage review completion cannot authorize RTL edits")
 
         elif status == "EVIDENCE_INSUFFICIENT":
             if repair_plan is not None:
@@ -431,15 +497,20 @@ class DebuggerAgent(APIAgent):
     @staticmethod
     def _build_task(context: Mapping[str, Any]) -> str:
         serialized = yaml.safe_dump(dict(context), sort_keys=False, default_flow_style=False)
-        return f"""Diagnose the deterministic RTL failure and produce a constrained repair decision.
+        return f"""Diagnose the deterministic verification result and produce a constrained decision.
 
 RULES
 -----
-1. Treat deterministic verification evidence as authoritative. Establish the fatal
+1. Treat deterministic verification evidence as authoritative. Establish any fatal
    failure before reading current RTL and separate fatal errors from warnings.
+   A passing simulation can still have measured unhit bins.
    Use failed_run_artifacts for the actual assertion, recent all-interface snapshots,
    related signal names, and most recent oracle-checked stimuli. Full artifacts stay
    on disk; do not infer a missing value from a truncated log.
+   When a failure record includes protocol_edge_evidence, use the independently
+   observed public-port acceptances to verify what the authored checker counted.
+   A zero authored count does not establish zero DUT transfers when that evidence
+   records accepting edges. Check scope and reset epochs before comparing counts.
 2. Expected behavior comes from the frozen architecture/interface and frozen
    independent verifier artifacts. Never weaken or edit tests/reference behavior.
    Assess root causes in this strict order: RTL_DESIGN, GOLDEN_MODEL,
@@ -465,11 +536,41 @@ RULES
    when the available deterministic evidence is inadequate.
 6. Do not emit RTL code. Describe the conceptual repair precisely enough for the RTL
    Generator to implement while preserving all unaffected behavior.
-7. Preserve the deterministic failure_class supplied in the context.
+7. Preserve any specific deterministic failure_class supplied in the context.
+   Refine UNKNOWN, SIMULATION_TIMEOUT or COVERAGE_MISS when evidence supports it.
 8. REPAIR_PLAN_READY means RTL_DESIGN is the supported root cause.
    VERIFICATION_REPAIR_REQUIRED is permitted only for a high-confidence
    GOLDEN_MODEL, LLM_OPERATION_ASSERTION, or TESTBENCH_INFRASTRUCTURE defect after
    RTL_DESIGN and every intervening higher-priority domain were concretely eliminated.
+9. Review measured missing bins and any retained execution history. For a passing
+   simulation with unhit bins, return COVERAGE_REVIEW_COMPLETE with no repair plan
+   and no affected modules when no concrete verifier defect requires repair.
+   Record the likely stimulus or sampling gap and any unresolved reachability.
+   Return VERIFICATION_REPAIR_REQUIRED only with concrete evidence of a
+   verifier-owned defect. Never authorize RTL changes from a passing coverage
+   review. Preserve solver-confirmed legal witnesses as reachability
+   evidence, not measured DUT coverage. Diagnose packing/traffic/sampling and
+   predicate meaning separately. Missing evidence or an UNKNOWN/timeout solver
+   result does not prove a bin impossible. Do not discard earlier assertion errors
+   because a later stimulus run passed; request a specific replay when needed.
+10. For VERIFICATION_REPAIR_REQUIRED, return one verifier_findings item per
+    separately supported defect. Identify the kind, owned tests/ or reference/
+    path, one-based line and exact source line. Include the exact assertion
+    check_id or coverage bin_id where applicable. For an operation coverage
+    predicate in frozen_operation_coverage, use bin_id and null source fields.
+    Use the existing verifier_repair_evidence_refs or bin:<exact measured bin ID>.
+    failure:N indexes the bounded cocotb failure records from 1. If citing a
+    simulator log, quote its exact diagnostic text in log_excerpt. Use null for
+    fields that do not apply. Describe the contract expectation, what the source
+    or observation violates, and the smallest concrete correction at that target.
+    A zero hit count alone does not justify any finding. For a STIMULUS finding,
+    identify either an execution diagnostic for invalid sequencing or the
+    reachable bin and missing traffic. For COVERAGE_PREDICATE
+    identify which contract behavior the current predicate misclassifies. For
+    COVERAGE_SAMPLING identify which observation or sampling event is wrong.
+    Use separate CHECKER, GOLDEN_MODEL, and DRIVER findings where supported.
+    Do not suggest RTL, contract, or code-owned monitor edits in these findings.
+    Return an empty verifier_findings array for every other status.
 
 DEBUGGER CONTEXT
 ----------------

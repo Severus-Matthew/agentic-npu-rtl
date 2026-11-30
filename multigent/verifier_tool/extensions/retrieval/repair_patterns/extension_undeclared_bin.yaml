@@ -1,0 +1,10 @@
+api: multigent.verifier_tool.sample_extension_coverage
+source_match: runtime_diagnostic
+exception_type: CoverageRuntimeError
+detail_pattern: 'Extension .+ reported undeclared coverage bin\(s\) \[.+\]'
+source_designs: [tlul_sram_flat, tlul_sram_integrity_adapter]
+symptom: The classifier reports an undeclared extension coverage bin name.
+applies_when: The runtime resolves the extension obligation and reports the unexpected bin names.
+confirm: Compare the classifier output with the current declared bin names for that exact extension. Check the request ID and where the classifier derives each name.
+repair: Return the declared name for each predicate and keep the empty hit set when no predicate holds. Preserve all required bins and use separate tests for valid hits, legal non-hits and undeclared names.
+limit: The runtime checks membership in the declaration. Use observed hit and non-hit traces to establish predicate correctness.

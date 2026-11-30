@@ -1,27 +1,47 @@
-"""Explicit compilation boundary for indexed blocks and normalized rows.
+"""Explicit compilation boundary for structured integer operations.
 
-These profiles change logical I/O, not the meaning of the existing dense QK,
-mask, or GEMM profiles. No signal-name or RTL-based inference is performed.
+Bind explicitly declared tensor or vector roles and preserve their numeric
+rules. Shape and semantics come from the contract.
 """
 
 from __future__ import annotations
 
 from copy import deepcopy
+from importlib import import_module
 from math import prod
-from typing import Any, Mapping
+from typing import Mapping
 
 
-STRUCTURED_PROFILES = frozenset({"integer_block_matmul", "fixed_point_softmax"})
+_PRIMITIVES = {
+    "integer_relu": "relu",
+    "integer_bias_add": "bias_add",
+    "integer_affine_quantize": "affine_quantize",
+    "integer_fixed_point_scale": "fixed_point_scale",
+    "integer_binary_mask": "binary_mask",
+    "integer_dot_product": "dot_product",
+    "integer_value_reduction": "value_reduction",
+}
+STRUCTURED_PROFILES = frozenset({"integer_block_matmul", "fixed_point_softmax", *_PRIMITIVES})
 
 
 def profile_module(profile: str):
     if profile == "integer_block_matmul":
-        from . import blocks
-        return blocks
+        from ...operation.components.indexed_block_matmul import model
+        return model
     if profile == "fixed_point_softmax":
-        from . import softmax
-        return softmax
+        from ...operation.components.softmax import model
+        return model
+    if profile in _PRIMITIVES:
+        return import_module(f"...operation.components.{_PRIMITIVES[profile]}.model", __package__).PROFILE
     raise ValueError(f"Unknown structured arithmetic profile {profile!r}")
+
+
+def primitive_feature_families():
+    families = {}
+    for profile in _PRIMITIVES:
+        primitive = profile_module(profile)
+        families[primitive.FAMILY] = primitive.feature_family(profile)
+    return families
 
 
 def compile_structured_arithmetic(operation, architecture, declaration):

@@ -1,0 +1,101 @@
+axi4_4k_boundary:
+  scope: standard_channel
+  match:
+    protocol_profile: axi4
+    protocol_channels: [write_address, read_address]
+    required_fields: [addr, len, size, burst]
+  description: Exercise bursts ending at and near a 4-KiB address boundary.
+  coverage:
+    bins:
+      - {name: ends_before_boundary, intent: Legal burst ending immediately before a 4-KiB boundary.}
+      - {name: ends_at_boundary, intent: Legal burst ending at the last byte before the boundary.}
+      - {name: would_cross_boundary, required: false, intent: Diagnostic-only observation; a compliant source must never transfer this burst.}
+
+axi4_burst_type:
+  scope: standard_channel
+  match: {protocol_profile: axi4, protocol_channels: [write_address, read_address]}
+  description: Cover every legal AXI4 burst encoding on accepted addresses.
+  coverage:
+    bins:
+      - {name: fixed, intent: Accepted AxBURST=FIXED.}
+      - {name: incrementing, intent: Accepted AxBURST=INCR.}
+      - {name: wrapping, intent: Accepted AxBURST=WRAP with a legal length and alignment.}
+
+axi4_burst_length:
+  scope: standard_channel
+  match: {protocol_profile: axi4, protocol_channels: [write_address, read_address]}
+  description: Cover single, ordinary, and extended incrementing bursts.
+  coverage:
+    bins:
+      - {name: single, intent: Accepted one-beat burst.}
+      - {name: two_to_sixteen, intent: Accepted 2-16 beat burst.}
+      - {name: seventeen_to_256, intent: Accepted 17-256 beat INCR burst.}
+
+axi4_transfer_size:
+  scope: standard_channel
+  match: {protocol_profile: axi4, protocol_channels: [write_address, read_address]}
+  description: Cover minimum, narrow, and full-bus transfer sizes.
+  coverage:
+    bins:
+      - {name: one_byte, intent: Accepted AxSIZE=0.}
+      - {name: narrow, intent: Accepted transfer wider than one byte but narrower than the data bus.}
+      - {name: full_width, intent: Accepted transfer whose bytes per beat equal the data-bus width.}
+
+axi4_alignment:
+  scope: standard_channel
+  match: {protocol_profile: axi4, protocol_channels: [write_address, read_address]}
+  description: Cover legal aligned and legal unaligned starts.
+  coverage:
+    bins:
+      - {name: aligned, intent: Accepted address aligned to AxSIZE.}
+      - {name: unaligned, intent: Accepted legal unaligned non-WRAP address.}
+
+axi4_write_strobe:
+  scope: standard_channel
+  match: {protocol_profile: axi4, protocol_channels: [write_data]}
+  description: Cover disabled, sparse, and full active write-byte lanes.
+  coverage:
+    bins:
+      - {name: all_zero, intent: Accepted beat with no byte strobes asserted.}
+      - {name: sparse, intent: Accepted beat with a nonzero non-full strobe mask.}
+      - {name: full, intent: Accepted beat with every bus byte enabled.}
+
+axi4_write_channel_order:
+  scope: standard_group
+  match: {protocol_profile: axi4, required_channels: [write_address, write_data]}
+  description: Cover all legal first-handshake orders of independent AW and W channels.
+  coverage:
+    bins:
+      - {name: address_first, intent: AW transfer precedes the first W transfer.}
+      - {name: data_first, intent: First W transfer precedes its AW transfer.}
+      - {name: same_cycle, intent: AW and first W transfer on the same active edge.}
+
+axi4_response_code:
+  scope: standard_channel
+  match: {protocol_profile: axi4, protocol_channels: [write_response, read_data]}
+  description: Partition legal AXI4 response encodings.
+  coverage:
+    bins:
+      - {name: okay, intent: Accepted OKAY response.}
+      - {name: exokay, required: false, intent: Accepted EXOKAY response when exclusive access is implemented.}
+      - {name: slverr, required: false, intent: Accepted SLVERR response when the contract exposes an error case.}
+      - {name: decerr, required: false, intent: Accepted DECERR response when the contract exposes a decode error.}
+
+axi4_outstanding_depth:
+  scope: standard_group
+  match: {protocol_profile: axi4}
+  description: Cover one and multiple outstanding requests, including ID partitions when present.
+  coverage:
+    bins:
+      - {name: one, intent: Exactly one request is outstanding.}
+      - {name: multiple_same_id, intent: Multiple requests with the same ID are outstanding.}
+      - {name: multiple_ids, required: false, intent: Requests with different IDs are outstanding.}
+
+axi4_sideband_partition:
+  scope: standard_field
+  match: {protocol_profile: axi4, protocol_channels: [write_address, write_response, read_address, read_data], protocol_fields: [id, lock, cache, prot, qos, region, user]}
+  description: Exercise zero and nonzero values for every implemented AXI4 sideband.
+  coverage:
+    bins:
+      - {name: zero, intent: Accepted transfer carries an all-zero sideband value.}
+      - {name: nonzero, intent: Accepted transfer carries a nonzero sideband value.}

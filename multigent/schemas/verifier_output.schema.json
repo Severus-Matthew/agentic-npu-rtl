@@ -21,6 +21,7 @@
     "summary": {"type": "string"},
     "reference_files": {
       "type": "array",
+      "description": "Independent reference models and shared utility/driver/checker functions without cocotb test entrypoints. Use reference/<feature>_reference.py or reference/<feature>_common.py; these do not require test coverage declarations.",
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -34,6 +35,7 @@
     },
     "test_files": {
       "type": "array",
+      "description": "Executable cocotb test modules, normally tests/test_<feature>.py. Every entry must be in the regression plan and declare coverage. Put utility-only helpers in reference_files instead.",
       "items": {
         "type": "object",
         "additionalProperties": false,

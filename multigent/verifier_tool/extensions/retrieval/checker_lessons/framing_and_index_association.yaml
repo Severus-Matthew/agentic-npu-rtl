@@ -1,0 +1,8 @@
+id: check.framing_and_index_association
+domains: [operation, protocol]
+query: 'frame|lane|packing|row|bank|index|slice'
+source_designs: [gemm_golden, int8_gemm, int8_gemm_hls_golden, mase_rmsnorm, mase_rmsnorm_flat, mase_softermax_flat, mase_softermax_o09r1, rms_norm_2d, softermax]
+applies_when: The DUT processes packed coordinates or frames and public input/output ordering is specified.
+check: Decode each completed lane or coordinate from the actual transfer and compare it with the corresponding independent expected value. Check that every required coordinate appears exactly as declared.
+stimulus: Use distinct data per coordinate, including neighbor lanes, tail lanes and at least one boundary between frames or banks.
+limit: Reset, padding and suppressed lanes follow the contract. Repeated uniform values may hide a permutation.

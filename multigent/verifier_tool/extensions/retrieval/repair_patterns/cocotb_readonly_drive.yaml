@@ -1,0 +1,11 @@
+api: cocotb.triggers.ReadOnly
+source_match: runtime_diagnostic
+exception_type: RuntimeError
+detail_pattern: 'Attempting settings a value during the ReadOnly phase\.'
+validation_pattern: 'writes during the ReadOnly phase without a proven future writable boundary'
+source_designs: [banked_bf16_elementwise, eltwise_layer, obi_atop_flat, obi_atomic_memory_resolver]
+symptom: A DUT signal assignment runs after ReadOnly without advancing to a writable phase.
+applies_when: The active diagnostic identifies a DUT write on a path that can still be in ReadOnly.
+confirm: Trace the wait before the failing write through loops, helper returns, and cleanup paths. A helper can leave the caller in the observation phase.
+repair: Keep settled observations where required. Move the drive to a future writable boundary, such as the inactive edge of the channel clock or a positive simulation-time step compatible with its timing, before writing DUT handles.
+limit: Resume drives on a future writable phase and preserve the intended accepting edge.

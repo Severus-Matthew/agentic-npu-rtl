@@ -1,0 +1,9 @@
+id: check.preserve_result_discrimination_in_repair
+evidence: checker_counterexample
+domains: [operation]
+query: 'lane.{0,15}mismatch|golden|result comparison|writeback'
+source_designs: [banked_20x20_bf16_gemm, gemm_layer]
+applies_when: Output control and addresses can be correct independently of the mathematical result.
+check: Ensure the qualified payload reaches the independent golden comparison. Address, byte mask and completion checks cannot detect a payload-only change.
+stimulus: Compare a correct trace and one that changes only a qualified output value. Keep accepted inputs, completion identity and control fields identical and require the altered payload to fail.
+limit: The negative control checks discrimination of the checker. It does not establish a cause for the original runtime mismatch.

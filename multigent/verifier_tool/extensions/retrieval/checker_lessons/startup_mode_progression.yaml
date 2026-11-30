@@ -1,0 +1,8 @@
+id: check.startup_mode_progression
+domains: [lifecycle]
+query: 'startup.{0,27}(health|progress|pass|bypass)|health.{0,19}(check|pulse)|conditioner.{0,26}(complete|done)|bypass.{0,23}(startup|conditioner)'
+source_designs: [entropy_main_flat, entropy_health_conditioning_control]
+applies_when: Public startup state depends on a configured mode and accepted health or conditioning events.
+check: Track startup prerequisites from accepted configuration and reset. Compute the expected progression per mode and apply disable or fault priority where it overlaps progress. Check the corresponding public outputs and next states.
+stimulus: Prepare separate normal progression, bypass, missing prerequisite, disable-overlap, and recovery traces with the relevant public events.
+limit: The number of health samples, bypass behavior, state encodings and conditioning stages must be declared and observable.

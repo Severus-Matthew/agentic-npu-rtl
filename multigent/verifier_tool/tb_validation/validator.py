@@ -30,23 +30,20 @@ def _canonical_validator(
 ) -> None:
     """Reuse the canonical deterministic checks without duplicating their policy."""
 
-    # Imported lazily to keep this facade out of VerifierAgent's import graph.  The
-    # validator is code-only despite currently living on the agent class.
-    from multigent.agents.verifier import VerifierAgent
+    from .artifact import validate_context, validate_prepared_result
+    from .errors import ArtifactValidationError
 
     try:
-        VerifierAgent._validate_context(context)
-        VerifierAgent._validate_prepared_result(result=candidate, context=context)
-    except Exception as exc:
-        if type(exc).__name__ != "AgentRuntimeError":
-            raise
+        validate_context(context)
+        validate_prepared_result(result=candidate, context=context)
+    except ArtifactValidationError as exc:
         raise DeterministicArtifactError(str(exc)) from exc
 
 
 _FINDING_BOUNDARY = re.compile(
     r"; (?=(?:test source \d+|Test source|A new capture_protocol_event_trace|"
-    r"cycle_trace record|transaction_trace record|Ready/valid handshake output|"
-    r"component |"
+    r"capture_public_port_trace result|cycle_trace record|transaction_trace record|Ready/valid handshake output|Cocotb |Reusable protocol transfer binding|"
+    r"component |Invalid verifier_tool import|Invalid Python reflection call|source=\d+,\s*line=\d+:|_contract_record_checked_stimulus |"
     r"Every _contract_|Stimulus intent|"
     r"Stimulus |Every Verifier-authored|Verifier must|Stimulus coverage intent|"
     r"STIMULUS_COVERAGE_INTENTS|Verifier-authored operation|Missing |Unknown |"
@@ -57,6 +54,141 @@ _FINDING_BOUNDARY = re.compile(
 def _finding_for(evidence: str) -> dict[str, str]:
     evidence = evidence.strip() or "unknown deterministic validation error"
     lowered = evidence.lower()
+    if "capture_public_port_trace result has no 'result' key" in lowered:
+        return {
+            "category": "INVALID_STIMULUS_MAPPING",
+            "requirement": "Checked stimulus must read the recorded coroutine result",
+            "evidence": evidence,
+            "recommended_change": (
+                "Read evidence['stimulus_result'] from the returned capture. "
+                "Keep cycle_trace for sampled public signals and preserve actual accepted "
+                "and observed data in the checked-stimulus mappings."
+            ),
+        }
+    if 'invalid local component wiring' in lowered:
+        return {
+            'category': 'INVALID_STIMULUS_MAPPING',
+            'requirement': 'Local components have executable, contract-local dependency wiring',
+            'evidence': evidence,
+            'recommended_change': 'Correct VERIFIER_COMPONENTS id/type/ABI/symbol/dependencies and import the actual implementation into the owning test module. Use contract_component_v1 for a novel invocation shape; keep compatible builtins and pipeline monitors. Bind custom observation decoders through OPERATION_IO_ADAPTERS. Do not edit the frozen contract or shared catalog and do not merely declare an unexecuted helper.',
+        }
+    if 'verification_plan.' in lowered or 'full regression group' in lowered:
+        return {
+            'category': 'INVALID_STIMULUS_MAPPING',
+            'requirement': 'The structured regression plan references real emitted test modules',
+            'evidence': evidence,
+            'recommended_change': 'Regenerate the complete structured Verifier artifact to repair verification_plan and its regression groups consistently. This metadata is outside the local Python-source patch ABI; do not invent verification/verification_plan.json as a patch target. Preserve required tests, checks, seed and policy limits; do not merely drop missing test implementations.',
+        }
+    if "invalid verifier_tool import" in lowered:
+        return {
+            "category": "INVALID_STIMULUS_MAPPING",
+            "requirement": "Generated Python imports existing verifier_tool modules and exports",
+            "evidence": evidence,
+            "recommended_change": (
+                "Use the exact existing public import suggested in the diagnostic. "
+                "Solver helpers are exported by multigent.verifier_tool; do not "
+                "invent a separate module from a helper's name. Import only APIs "
+                "you actually use, preserve the checker/stimulus semantics, and "
+                "do not create a compatibility shim in the generated candidate."
+            ),
+        }
+    if "invalid z3 assessment declaration:" in lowered:
+        return {
+            "category": "INVALID_STIMULUS_MAPPING",
+            "requirement": "LLM-owned numerical operations declare Z3 implementation status with reason and evidence",
+            "evidence": evidence,
+            "recommended_change": (
+                "Implement Z3-based stimulus generation for representable targets. "
+                "In a generated reference file, add/correct the literal Z3_ASSESSMENT "
+                "entry for every named operation with status, reason and evidence. "
+                "If a part cannot be represented or is blocked, identify the exact "
+                "part, supporting evidence and alternative validation. A declaration "
+                "does not prove feasibility or excuse missing checks; do not classify "
+                "UNSAT or timeout as an unsupported representation."
+            ),
+        }
+    if 'coverage-obligation mapping does not match the deterministic' in lowered:
+        return {
+            'category':'COVERAGE_DEFINITION',
+            'requirement':'Every redundant coverage declaration matches the same frozen plan',
+            'evidence':evidence,
+            'recommended_change':'Add missing IDs and remove unknown IDs consistently in coverage_obligations, COVERAGE_OBLIGATIONS, STIMULUS_COVERAGE_INTENTS and matching STIMULUS records. Preserve all still-required targets and executable semantic checks; do not change the frozen plan or claim a hit from metadata alone.',
+        }
+    if 'writes during the readonly phase' in lowered:
+        return {
+            'category':'INVALID_STIMULUS_MAPPING',
+            'requirement':'A driver writes only after a proven writable boundary',
+            'evidence':evidence,
+            'recommended_change':'Separate driving and observation, or cross a positive Timer/future clock edge before the next DUT write on every branch, loop back-edge, continue/break and finally path. ReadOnly/ReadWrite alone is not a time advance. Keep pre-edge acceptance tuples and the intended assertions.',
+        }
+    if 'invalid python reflection call' in lowered:
+        return {
+            'category': 'INVALID_STIMULUS_MAPPING',
+            'requirement': 'Executable Python must use the real reflection builtin ABI',
+            'evidence': evidence,
+            'recommended_change': 'Use getattr(dut, exact_public_port).value to access a signal handle. setattr(obj, name, value) takes three positional arguments and returns None; it is not a handle lookup. Repair the named call without changing the property or introducing internal signals.',
+        }
+    if ('every _contract_record_checked_stimulus call needs one literal label' in lowered
+            or 'needs a # stimulus [' in lowered
+            or 'stimulus_coverage_intents labels must match' in lowered):
+        return {
+            'category': 'INVALID_STIMULUS_MAPPING',
+            'requirement': 'Ledger call labels must be literal strings matching the declared intent',
+            'evidence': evidence,
+            'recommended_change': 'Preserve the declared targets and use the exact literal label at each checked-stimulus call. Dynamic f-string labels are not supported by this static contract. A comment alone cannot implement traffic or its ledger record.',
+        }
+    if (re.search(r"component ['\"](?:protocol|lifecycle)\.driver\.", lowered)
+            and "argument '" in lowered):
+        return {
+            "category": "INVALID_STIMULUS_MAPPING",
+            "requirement": "Reusable drivers must satisfy their normative argument schema",
+            "evidence": evidence,
+            "recommended_change": "Keep the reusable driver and repair the named argument using its normative call contract. Request totals are not channel pause schedules; all-zero traffic does not qualify a reuse call. Do not replace this binding error with a hand-written duplicate driver.",
+        }
+    if "reusable protocol transfer binding is invalid" in lowered:
+        return {
+            "category": "INVALID_STIMULUS_MAPPING",
+            "requirement": "Reusable transfer helpers use the exact role-bound channel ABI",
+            "evidence": evidence,
+            "recommended_change": "Keep the reusable driver/sink. Resolve its exact channel with the code-owned accessor, or supply direction, valid, ready, and fields={logical_field: exact_public_signal}. fields is a mapping, not a signal list. Use the frozen port directions; do not add duplicate manual VALID/READY loops to hide a malformed helper binding.",
+        }
+    if "unsupported literal value(s)" in lowered and "record['event']" in lowered:
+        return {
+            "category": "INVALID_ASSERTION",
+            "requirement": "Canonical recorder event comparisons use its closed documented vocabulary",
+            "evidence": evidence,
+            "recommended_change": "Use only canonical accepted/cancelled/completed/success/error events for the corresponding documented outcome. Do not invent a synonym or default an unknown event to success. A derived semantic event needs an explicitly authored observation model tied to the real source evidence, not a renamed canonical record.",
+        }
+    if "expected/observed mappings must have identical keys" in lowered:
+        return {
+            "category": "INVALID_STIMULUS_MAPPING",
+            "requirement": "Checked expected/observed values use the same equality schema",
+            "evidence": evidence,
+            "recommended_change": (
+                "Use identical semantic keys for independently expected and actually observed values. "
+                "Assert bounds or relations separately; do not compare an expected minimum key "
+                "against a differently named measured count. Keep request metadata in inputs, "
+                "not as copied expected/observed output evidence."
+            ),
+        }
+    if "received unstarted coroutine" in lowered and "cocotb" in lowered:
+        return {
+            "category": "INVALID_STIMULUS_MAPPING",
+            "requirement": "Cocotb First/Combine consume Tasks or Triggers, not raw coroutine objects",
+            "evidence": evidence,
+            "recommended_change": "Schedule each coroutine with cocotb.start_soon(...) before passing its Task to First/Combine, or pass actual Trigger objects. Await the outer combinator. Do not sequentially pre-await work that must run concurrently.",
+        }
+    if "asynchronous transfer helper" in lowered and "must be awaited" in lowered:
+        return {
+            "category": "INVALID_STIMULUS_MAPPING",
+            "requirement": "Executable asynchronous traffic has an awaited owner",
+            "evidence": evidence,
+            "recommended_change": (
+                "Await the helper directly or pass its unstarted coroutine in the documented "
+                "stimulus slot of an imported evidence capture and await that outer capture. "
+                "Do not pre-await a capture's stimulus or discard an unexecuted coroutine."
+            ),
+        }
     if (
         "resolves multiple runtime bindings" in lowered
         and "capture_protocol_event_traces" in lowered
@@ -104,6 +236,19 @@ def _finding_for(evidence: str) -> dict[str, str]:
                 "assertions and place their verifier-authored assertion block after it"
             ),
         }
+    if "every verifier-authored assert needs a feature comment" in lowered:
+        return {
+            "category": "MISSING_ASSERTION",
+            "requirement": "Each authored assertion retains its exact domain/feature annotation",
+            "evidence": evidence,
+            "recommended_change": (
+                "Immediately above each named assert, use the exact accepted syntax "
+                "'# PROTOCOL ASSERTION [exact_feature_id]' for protocol/lifecycle checks "
+                "or '# LLM-GENERATED OPERATION ASSERTION [exact_feature_id]' for residual "
+                "operation checks. '# FEATURE ASSERTION [...]' is not accepted. Keep the "
+                "assert and its behavior; do not delete/relabel a catalog-owned duplicate"
+            ),
+        }
     if (
         "a new capture_protocol_event_trace stimulus is started immediately" in lowered
         and "readonly phase" in lowered
@@ -142,8 +287,11 @@ def _finding_for(evidence: str) -> dict[str, str]:
             "evidence": evidence,
             "recommended_change": (
                 "Add each exact ID listed under missing to a reachable "
-                "STIMULUS_COVERAGE_INTENTS target list and to the matching STIMULUS "
-                "record. Preserve existing targets. The corresponding scenario must "
+                "STIMULUS_COVERAGE_INTENTS target list and the matching STIMULUS "
+                "record; remove every ID listed under unknown from both. Reconcile "
+                "test coverage_obligations, COVERAGE_OBLIGATIONS and all intent/record "
+                "targets with the same current frozen plan, preserving all still-required "
+                "targets and executable semantic checks. The corresponding scenario must "
                 "actually create the named condition; do not add a target only to "
                 "silence validation"
             ),
@@ -172,10 +320,14 @@ def _finding_for(evidence: str) -> dict[str, str]:
             "requirement": "Each checked stimulus must correspond to a distinct DUT observation",
             "evidence": evidence,
             "recommended_change": (
-                "Keep the existing passing scenario. For the named later stimulus, "
-                "drive a genuinely new DUT transaction, await its observed result, "
-                "and record those new values under its existing label; do not "
-                "reuse the prior checked result or claim a coverage hit"
+                "Preserve all existing semantic scenarios and checks. The local gate "
+                "cannot prove distinct observations in a buffered batch recorded after "
+                "the traffic loop; this diagnostic alone does not establish that the "
+                "observations were reused. Record each checked result inside the loop "
+                "after its awaited DUT traffic, using a stable literal label if needed "
+                "and reconciling the intent metadata. If traffic really was reused, "
+                "drive and await a new transaction. Never copy old expected/observed "
+                "values or fabricate a coverage hit"
                 + (
                     ". For the listed stall_stability targets, present valid and "
                     "payload before ready, hold them stable while stalled, and "
@@ -242,11 +394,20 @@ def _finding_for(evidence: str) -> dict[str, str]:
             ),
             "evidence": evidence,
             "recommended_change": (
-                "Start the reusable capture_protocol_event_trace monitor before "
-                "the extension stimulus, then pass evidence['cycle_trace'] and "
-                "evidence['transaction_trace'] directly to the named assertion "
-                "and coverage functions. Do not reconstruct either trace from "
-                "planned inputs, scenario labels, constants, or returned markers"
+                "First distinguish runtime observations from independent expectation/"
+                "configuration arguments. Declare and consume real expectation/configuration "
+                "knobs in the appropriate branch parameters; do not replace expectations "
+                "with DUT outputs or relabel fabricated observations as knobs. "
+                "Start observation before stimulus. For an explicitly bound "
+                "protocol use capture_protocol_event_trace and pass its "
+                "evidence['cycle_trace'] and evidence['transaction_trace']; for "
+                "a custom public interface use capture_public_port_trace and "
+                "derive transactions from real accepted pre-edge samples. A "
+                "local observer/driver may instead return DUT-derived records "
+                "explicitly; in-place mutation of a caller-owned empty list "
+                "is not statically proven. Keep request/response association "
+                "and reset epochs; never substitute planned inputs, labels, "
+                "constants, or unconditional success markers for observations"
             ),
         }
     if "capture_protocol_event_trace must receive the unawaited stimulus" in lowered:
@@ -462,12 +623,14 @@ def findings_from_coverage(coverage: Mapping[str, Any]) -> list[dict[str, str]]:
     for obligation, bins in grouped.items():
         findings.append(
             {
-                "category": "MISSING_STIMULUS",
-                "requirement": f"Runtime coverage obligation {obligation} must close",
+                "category": "COVERAGE_DEFINITION",
+                "requirement": f"Review reachability and stimulus for uncovered obligation {obligation}",
                 "evidence": f"functional coverage hit count is 0 for bins={bins}",
                 "recommended_change": (
-                    "Preserve all existing tests and add the smallest legal DUT stimulus/check "
-                    "needed to exercise this exact bin; do not synthesize a hit"
+                    "Determine whether the predicate is meaningful and has a contract-legal witness. "
+                    "If it does, report a stimulus gap without failing assertion/coverage quality. "
+                    "If it does not, repair the coverage definition. A missing hit alone does not "
+                    "distinguish these cases; do not synthesize hits or weaken the predicate"
                 ),
             }
         )
@@ -484,9 +647,9 @@ def findings_from_coverage(coverage: Mapping[str, Any]) -> list[dict[str, str]]:
         findings.append(
             {
                 "category": "COVERAGE_DEFINITION",
-                "requirement": "Functional coverage must be exactly 100 percent",
+                "requirement": "Review coverage quality separately from stimulus closure",
                 "evidence": f"coverage status={coverage.get('status')!r}, percent={coverage.get('coverage_percent')!r}",
-                "recommended_change": "Repair the smallest verifier-owned coverage or stimulus defect and rerun",
+                "recommended_change": "Missing hits alone do not fail artifact quality; inspect legality, predicate meaning and independent assertion correctness",
             }
         )
     return findings
@@ -542,7 +705,9 @@ def extract_literal_coverage_obligations(
     if len(declarations) != 1:
         raise ValueError(
             f"Generated test file {filename} must define exactly one module-level "
-            "COVERAGE_OBLIGATIONS literal"
+            "COVERAGE_OBLIGATIONS literal. test_files is for executable cocotb "
+            "test modules; put utility-only source in reference_files as "
+            "reference/<feature>_common.py, without a test coverage declaration."
         )
     try:
         value = ast.literal_eval(declarations[0])

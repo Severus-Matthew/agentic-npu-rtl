@@ -1,0 +1,10 @@
+aliases: [block_matmul, blocked_qk, indexed_block_matmul]
+optional_concepts: {}
+baseline_concepts: [dimensions, block_selection, block_mapping, block_tails, block_reduction]
+starter_bins:
+  dimensions: [fixed_shape]
+  block_selection: [empty, singleton, multiple, nonadjacent, reordered, duplicate]
+  block_mapping: [origin, nonzero_row, nonzero_column, distinct_tile_results]
+  block_tails: [full_tile, row_tail, column_tail, reduction_tail]
+  block_reduction: [single_chunk, multiple_chunks, zero_result, positive_result, negative_result, nonzero_reduction_tail]
+feature_groups: {}

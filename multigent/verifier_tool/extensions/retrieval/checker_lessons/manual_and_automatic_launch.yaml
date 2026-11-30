@@ -1,0 +1,9 @@
+id: check.manual_and_automatic_launch
+evidence: checker_counterexample
+domains: [lifecycle]
+query: 'manual.{0,25}(launch|start)|automatic.{0,22}(launch|start)|auto.start|complete.{0,20}inputs.{0,20}launch'
+source_designs: [aes_control_flat, aes_manual_automatic_control]
+applies_when: The controller can launch from an explicit command in one mode and completion of legal operands or configuration in another.
+check: Record accepted prerequisite writes and the active mode. Check that a qualifying manual trigger or the last required automatic input produces its corresponding public launch, with no early or duplicate launch.
+stimulus: Exercise an explicit manual start and an automatic start after completing the required inputs. Hold one input missing in an automatic near-miss and fully load manual inputs without issuing the trigger.
+limit: Derive acceptance, required prerequisites, trigger latency and retrigger behavior from the contract.

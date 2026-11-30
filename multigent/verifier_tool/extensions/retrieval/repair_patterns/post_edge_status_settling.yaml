@@ -1,0 +1,9 @@
+api: cocotb.triggers.RisingEdge
+source_match: validation
+detail_pattern: 'Cocotb output/status read occurs immediately after RisingEdge without a settling observation;'
+source_designs: [aes_control_flat, aes_manual_automatic_control, csrng_cmd_flat, csrng_command_lifecycle, eltwise_layer, banked_bf16_elementwise, entropy_main_flat, entropy_health_conditioning_control, obi_atop_flat, obi_atomic_memory_resolver, reduction_layer, replicated_u16_reduction]
+symptom: A registered output or status read can see the previous value immediately after RisingEdge.
+applies_when: The diagnostic identifies an unsettled read of state expected to reflect the just-completed edge.
+confirm: Check that the property refers to updated state and establish whether the coroutine will drive any DUT signal after the observation.
+repair: In a read-only monitor await ReadOnly before sampling updated state. In a coroutine that also drives, use a compatible positive Timer to allow settling within the contract observation window or separate observation and drive ownership.
+limit: Use the pre-edge snapshot for ready/valid acceptance on the edge. Choose the observation window from the contract and active clock.

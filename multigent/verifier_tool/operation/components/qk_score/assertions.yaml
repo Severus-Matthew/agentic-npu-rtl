@@ -1,0 +1,25 @@
+external_invariants: [qk.zero_operand, qk.equal_queries, qk.equal_keys]
+feature_checks:
+  dimensions: [the score tensor contains exactly the declared fixed Q by S coordinates and each dot product reduces exactly D terms]
+  operand_values: [Q and K elements are decoded independently using their declared signed widths before multiplication]
+  accumulation: [every mathematical prefix and declared accumulator conversion follows the contract-defined increasing-D reduction order]
+  attention_scores: [each emitted score is associated with its query and key coordinate and has the expected zero positive or negative classification]
+required_properties:
+  oracle_equivalence:
+    applies_when: always
+    check: Every transferred score equals the independent Q times K-transpose oracle using the exact declared reduction and result-conversion rules.
+  accepted_input_accounting:
+    applies_when: always
+    check: Count accepted Q and K elements independently; every accepted job consumes exactly its declared tensors with no loss, duplication, or cross-job mixing.
+  score_coordinate_order:
+    applies_when: always
+    check: Each score is associated with the correct query/key coordinate and appears in the contract-defined order.
+  exact_result_accounting:
+    applies_when: always
+    check: Each accepted legal job produces exactly Q times S score elements, with no missing or extra output.
+  completion_association:
+    applies_when: completion or done status exists
+    check: Completion occurs once per accepted checked job and never substitutes for missing score transfers.
+  reset_abort_no_ghost_result:
+    applies_when: reset can interrupt work
+    check: Reset follows the contract and no partial pre-reset QK job leaks into a later score result.

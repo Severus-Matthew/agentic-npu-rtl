@@ -49,7 +49,10 @@ class VerifierMetadataPatchError(ValueError):
     """A metadata edit is non-local, ambiguous, or does not match prior data."""
 
 
-_IDENTITY_FIELDS = {"operation_name", "family", "id", "concept", "source", "name"}
+# Only stable selectors and frozen hardware identity are immutable. Concept and
+# source are Verifier-authored classifications, and can be wrong in a draft.
+# The reconstructed artifact still passes the full frozen-contract validator.
+_IDENTITY_FIELDS = {"operation_name", "family", "id", "name"}
 _SELECTORS = {"operation_coverage": "operation_name", "coverpoints": "id", "bins": "name"}
 
 

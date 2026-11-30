@@ -1,0 +1,10 @@
+aliases: [attention_scale, scaled_attention_score, qk_scale]
+optional_concepts: {}
+baseline_concepts: [dimensions, score_values, rounding, scaled_values, attenuation]
+starter_bins:
+  dimensions: [fixed_shape]
+  score_values: [zero, positive, negative, minimum, maximum]
+  rounding: [exact, positive_fraction_discarded, negative_fraction_discarded]
+  scaled_values: [zero_scaled, positive_scaled, negative_scaled]
+  attenuation: [zero_preserved, magnitude_reduced]
+feature_groups: {}

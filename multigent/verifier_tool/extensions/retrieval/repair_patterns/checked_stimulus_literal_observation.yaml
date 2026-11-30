@@ -1,0 +1,9 @@
+api: multigent.verifier_tool.record_stimulus
+source_match: validation
+detail_pattern: '_contract_record_checked_stimulus observed mapping contains literal constants instead of DUT-derived observations;'
+source_designs: [aes_control_flat, aes_manual_automatic_control, apb_cross_clock, apbxclk, axi_id_flat, axi_id_namespace_remapper, axis_64_to_16_downsizer, banked_bf16_elementwise, csrng_cmd_flat, csrng_command_lifecycle, eltwise_layer, entropy_health_conditioning_control, entropy_main_flat, hmac, hmac_flat_wrapper, obi_atomic_memory_resolver, obi_atop_flat, obi_to_apb, obi_to_apb_bridge, obi_to_apb_flat_wrapper, opentitan_hmac_context_switch, opentitan_rom_controller_boot_check, rom_ctrl_fsm, rom_ctrl_fsm_flat_wrapper, stream_down_flat, tlul_sram_flat, tlul_sram_integrity_adapter, wbxclk, wishbone_cross_clock]
+symptom: One or more observed ledger fields are constants inside an otherwise valid measurement record.
+applies_when: The checked-stimulus validator identifies literal observed fields or aliases of those literals.
+confirm: Trace each named field from an accepted DUT event or qualified sample into the observed mapping. Inspect the individual fields even when the surrounding record contains real DUT data.
+repair: Store the measured payload, status, event, or count in its corresponding observed field. Preserve independently derived expected values. Exercise a legal completion and a trace with unchanged surrounding fields and the observed field absent or different.
+limit: Use the contract's exact acceptance and observation windows, especially for short pulses and stalled responses.

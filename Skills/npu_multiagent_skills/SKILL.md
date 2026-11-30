@@ -36,9 +36,6 @@ The pack contains seven skills:
 6. `skills/ppa_judge/SKILL.md`
    - Evaluates deterministic synthesis/timing/resource results, checks whether correctness is preserved, and proposes evidence-backed PPA optimizations.
 
-7. `skills/experiment_evaluator/SKILL.md`
-   - Runs and evaluates controlled one-shot, single-agent, and multi-agent experiments using common tasks, tools, budgets, and hardware metrics.
-
 ## Mandatory Loading Rule
 
 Every role-specific invocation MUST conceptually combine:
@@ -52,7 +49,6 @@ Examples:
 - Verification node: `project_contract` + `verifier`
 - Debug node: `project_contract` + `debugger`
 - PPA node: `project_contract` + `ppa_judge`
-- Experimental evaluation node: `project_contract` + `experiment_evaluator`
 
 The `project_contract` takes precedence if a role-specific instruction conflicts with a global invariant.
 
@@ -136,16 +132,6 @@ The PPA Judge may recommend changes for:
 
 Every RTL-changing PPA optimization invalidates prior functional-verification status and MUST route back through compilation and regression.
 
-### Research evaluation requests
-
-Use `experiment_evaluator` for comparisons among:
-
-- one-shot generation
-- single autonomous coding agent
-- multi-agent workflow
-
-Keep model, task, simulator, test suite, synthesis target, and evaluation rules controlled whenever possible. Record token usage, calls, wall-clock/tool time, repair iterations, human interventions, correctness, synthesis closure, and PPA metrics.
-
 ## Deterministic Authority
 
 LLM agents propose, diagnose, generate, and optimize.
@@ -187,7 +173,7 @@ If optimization is requested:
 -> PPA Judge again
 
 When acceptance criteria are satisfied or iteration limits are reached:
--> Experiment Evaluator / final run summary
+-> final run summary
 -> final artifacts
 
 ## Separation of Responsibilities

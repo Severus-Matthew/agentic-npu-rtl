@@ -14,6 +14,7 @@ from multigent.verifier_tool.orchestration.runtime import (
 )
 from multigent.verifier_tool.pool.feature_plans.catalog import operation_feature_selections
 from multigent.verifier_tool.pool.lifecycle_policy_pool import policy_extension_request
+from multigent.verifier_tool.lifecycle.components.command.stimulus import IllegalCommandCase, illegal_command_cases
 from multigent.verifier_tool.lifecycle.stimulus import (
     drive_accepted_command,
     drive_accepted_command_on_reset_release,
@@ -33,7 +34,7 @@ from multigent.verifier_tool.protocol.stimulus import (
     resolved_control_plane_probe_plan,
     resolved_operation_transport_variants,
 )
-from multigent.verifier_tool.protocol.stimulus.adapter import unpack_words
+from multigent.verifier_tool.protocol._shared.operation_memory_adapter import unpack_words
 from multigent.verifier_tool.pool.role_pool.standard_protocols import (
     compile_standard_protocol_plan,
 )
@@ -41,6 +42,17 @@ from multigent.verifier_tool.pool.role_pool.standard_protocols import (
 
 class AutomaticCampaignError(AssertionError):
     """The code-owned campaign cannot execute the frozen supported subset."""
+
+
+async def _probe_illegal_command(
+    dut: Any, clock_name: str, command: Mapping[str, Any], case: IllegalCommandCase,
+    status_bindings: Mapping[str, Any], *, timeout_cycles: int,
+) -> None:
+    await drive_accepted_command(
+        dut, clock_name, command, case.opcode,
+        metadata_values=case.metadata_values, timeout_cycles=timeout_cycles,
+    )
+    await _wait_status_pulse(dut, clock_name, status_bindings, "error", timeout_cycles=timeout_cycles)
 
 
 def _lifecycle_extension_fields(operation: Mapping[str, Any]) -> set[str]:
@@ -185,7 +197,7 @@ def _operation_protocol_lifecycle_reasons(operation: Mapping[str, Any], name: st
                         f"{name}:axi4_lite_operation_unaligned_address_not_executable"
                     )
             if profiles == {"axi4"}:
-                from multigent.verifier_tool.protocol.stimulus.drivers.axi4_outstanding import (
+                from multigent.verifier_tool.protocol.components.axi4.driver import (
                     AXI4_OUTSTANDING_ID_CHANNELS,
                 )
 
@@ -222,7 +234,12 @@ def _operation_protocol_lifecycle_reasons(operation: Mapping[str, Any], name: st
     if len(operation.get("outputs", [])) != 1:
         reasons.append(f"{name}:requires_one_serialized_output")
     job_acceptance = operation.get("lifecycle", {}).get("policy", {}).get("job_acceptance")
-    if job_acceptance == "control_plane_sequence":
+    if job_acceptance == "stream_transfers":
+        if profiles != {"ready_valid"} or not operation.get("inputs"):
+            reasons.append(f"{name}:stream_transfers_requires_ready_valid_inputs_and_output")
+        if len({item.get("channel") for item in bindings}) != len(bindings):
+            reasons.append(f"{name}:stream_transfers_requires_distinct_object_channels")
+    elif job_acceptance == "control_plane_sequence":
         if not isinstance(operation.get("lifecycle", {}).get("control_plane_sequence"), Mapping):
             reasons.append(f"{name}:command_legality_unresolved")
     else:
@@ -1166,16 +1183,13 @@ async def _run_axi4_operation_campaign(
         await drive_protocol_reset(dut, clock_name, reset_name, active_value, asserted_cycles=2)
     command = operation.get("lifecycle", {}).get("job_accept_channels", [])[0]
     metadata = _axi_command_metadata(operation, "interior")
-    await drive_accepted_command(
-        dut, clock_name, command, int(command["illegal_value"]),
-        metadata_values=metadata, timeout_cycles=timeout_cycles,
-    )
-    await _wait_status_pulse(
-        dut, clock_name,
-        operation.get("lifecycle", {}).get("status_bindings", {}),
-        "error", timeout_cycles=timeout_cycles,
-    )
-    await drive_protocol_reset(dut, clock_name, reset_name, active_value, asserted_cycles=2)
+    if not _lifecycle_extension_fields(operation) & {"illegal_command_behavior", "error_style", "error_timing"}:
+        for case in illegal_command_cases(command, metadata):
+            await _probe_illegal_command(
+                dut, clock_name, command, case, operation["lifecycle"].get("status_bindings", {}),
+                timeout_cycles=timeout_cycles,
+            )
+            await drive_protocol_reset(dut, clock_name, reset_name, active_value, asserted_cycles=2)
     for error_kind in ("read", "write"):
         await run_code_owned_axi4_operation_case(
             dut, interface, operation, cases[0],
@@ -1855,42 +1869,13 @@ async def _run_axi_lite_operation_campaign(
             dut, clock_name, reset_name, active_value, asserted_cycles=2
         )
 
-    await drive_accepted_command(
-        dut,
-        clock_name,
-        command,
-        int(command["illegal_value"]),
-        metadata_values=metadata,
-        timeout_cycles=timeout_cycles,
-    )
-    await _wait_status_pulse(
-        dut,
-        clock_name,
-        operation.get("lifecycle", {}).get("status_bindings", {}),
-        "error",
-        timeout_cycles=timeout_cycles,
-    )
-    await drive_protocol_reset(dut, clock_name, reset_name, active_value, asserted_cycles=2)
-
-    misaligned = dict(metadata)
-    first_pointer = next(iter(misaligned))
-    misaligned[first_pointer] += 1
-    await drive_accepted_command(
-        dut,
-        clock_name,
-        command,
-        int(command["legal_values"][0]),
-        metadata_values=misaligned,
-        timeout_cycles=timeout_cycles,
-    )
-    await _wait_status_pulse(
-        dut,
-        clock_name,
-        operation.get("lifecycle", {}).get("status_bindings", {}),
-        "error",
-        timeout_cycles=timeout_cycles,
-    )
-    await drive_protocol_reset(dut, clock_name, reset_name, active_value, asserted_cycles=2)
+    if not _lifecycle_extension_fields(operation) & {"illegal_command_behavior", "error_style", "error_timing"}:
+        for case in illegal_command_cases(command, metadata):
+            await _probe_illegal_command(
+                dut, clock_name, command, case, operation["lifecycle"].get("status_bindings", {}),
+                timeout_cycles=timeout_cycles,
+            )
+            await drive_protocol_reset(dut, clock_name, reset_name, active_value, asserted_cycles=2)
 
     for error_kind in ("read", "write"):
         await run_code_owned_axi_lite_operation_case(
@@ -2137,10 +2122,13 @@ async def run_code_owned_operation_case(
     name = str(operation_metadata.get("operation_name", ""))
     lifecycle = operation_metadata.get("lifecycle", {})
     commands = list(lifecycle.get("job_accept_channels", []))
-    if len(commands) != 1 or not commands[0].get("legal_values"):
+    streaming = lifecycle.get("policy", {}).get("job_acceptance") == "stream_transfers"
+    if not streaming and (len(commands) != 1 or not commands[0].get("legal_values")):
         raise AutomaticCampaignError(
             f"operation {name!r} needs one command channel with machine-readable legal_values"
         )
+    if streaming and command_reset_release is not None:
+        raise AutomaticCampaignError("stream_transfers has no command to present on reset release")
     outputs = list(operation_metadata.get("outputs", []))
     if len(outputs) != 1:
         raise AutomaticCampaignError(
@@ -2174,18 +2162,20 @@ async def run_code_owned_operation_case(
         input_tasks.append(
             cocotb.start_soon(
                 _drive_after_event(
-                    phase_events[index],
+                    phase_events[0] if streaming else phase_events[index],
                     dut,
                     clock_name,
                     binding,
                     values,
-                    accepted_event=phase_events[index + 1],
+                    accepted_event=None if streaming else phase_events[index + 1],
                     ready_lead_cycles=input_ready_lead_cycles,
                     timeout_cycles=timeout_cycles,
                 )
             )
         )
-    if command_reset_release is None:
+    if streaming:
+        phase_events[0].set()
+    elif command_reset_release is None:
         await drive_accepted_command(
             dut,
             clock_name,
@@ -2219,6 +2209,17 @@ async def run_code_owned_operation_case(
     if not record:
         return None
     return _record_case(operation_metadata, case, observed_beats)
+
+
+async def _run_ready_valid_stimulus_cases(dut, clock_name, operation, cases, *, timeout_cycles):
+    """Drive checked jobs with simultaneous arrival and three output stall lengths."""
+    output_stalls = (0, 1, 3, 6)
+    for index, case in enumerate(cases):
+        await run_code_owned_operation_case(
+            dut, clock_name, operation, case,
+            output_initial_stall_cycles=output_stalls[index] if index < len(output_stalls) else None,
+            timeout_cycles=timeout_cycles,
+        )
 
 
 async def _run_case_with_input_stall(
@@ -2623,7 +2624,7 @@ def _random_legal_stimulus(operation: Mapping[str, Any], *, seed: int) -> dict[s
     """
 
     from multigent.verifier_tool.pool.operation_metadata.canonical import _integer_bounds
-    from multigent.verifier_tool.protocol.stimulus.adapter import expected_elements
+    from multigent.verifier_tool.protocol._shared.operation_memory_adapter import expected_elements
 
     rng = random.Random(seed)
     dimensions = operation.get("dimensions", {})
@@ -2830,6 +2831,10 @@ async def run_code_owned_verification_campaign(
                     timeout_cycles=timeout_cycles,
                 )
                 continue
+            if operation.get("lifecycle", {}).get("policy", {}).get("job_acceptance") == "stream_transfers":
+                await _run_ready_valid_stimulus_cases(dut, clock_name, operation, cases, timeout_cycles=timeout_cycles)
+                completed += len(cases)
+                continue
             extension_fields = _lifecycle_extension_fields(operation)
             if "reset_behavior" not in extension_fields:
                 abort_phases = [
@@ -2889,57 +2894,29 @@ async def run_code_owned_verification_campaign(
                         timeout_cycles=timeout_cycles,
                     )
                     completed += 1
-            # The first four jobs deterministically cover simultaneous output arrival
-            # plus exact one/short/long stalls; remaining jobs keep READY asserted.
-            output_stalls = (0, 1, 3, 6)
-            for index, case in enumerate(cases):
-                await run_code_owned_operation_case(
-                    dut,
-                    clock_name,
-                    operation,
-                    case,
-                    output_initial_stall_cycles=(
-                        output_stalls[index] if index < len(output_stalls) else None
-                    ),
-                    timeout_cycles=timeout_cycles,
-                )
-                completed += 1
+            await _run_ready_valid_stimulus_cases(dut, clock_name, operation, cases, timeout_cycles=timeout_cycles)
+            completed += len(cases)
 
             commands = list(operation.get("lifecycle", {}).get("job_accept_channels", []))
             if (
                 len(commands) == 1
-                and commands[0].get("illegal_value") is not None
                 and not extension_fields
                 & {"illegal_command_behavior", "error_style", "error_timing"}
             ):
-                await drive_accepted_command(
-                    dut,
-                    clock_name,
-                    commands[0],
-                    int(commands[0]["illegal_value"]),
-                    timeout_cycles=timeout_cycles,
-                )
-                await _wait_status_pulse(
-                    dut,
-                    clock_name,
-                    operation.get("lifecycle", {}).get("status_bindings", {}),
-                    "error",
-                    timeout_cycles=timeout_cycles,
-                )
-                if operation["lifecycle"]["policy"]["error_style"] == "sticky_until_reset":
-                    await drive_protocol_reset(
-                        dut, clock_name, reset_name, int(active_value), asserted_cycles=2
+                for illegal_case in illegal_command_cases(commands[0]):
+                    await _probe_illegal_command(
+                        dut, clock_name, commands[0], illegal_case, operation["lifecycle"].get("status_bindings", {}),
+                        timeout_cycles=timeout_cycles,
                     )
-                # Pulse errors permit immediate recovery; sticky errors first need
-                # their declared reset clearing event. Both paths run a checked job.
-                await run_code_owned_operation_case(
-                    dut,
-                    clock_name,
-                    operation,
-                    cases[0],
-                    timeout_cycles=timeout_cycles,
-                )
-                completed += 1
+                    if operation["lifecycle"]["policy"]["error_style"] == "sticky_until_reset":
+                        await drive_protocol_reset(
+                            dut, clock_name, reset_name, int(active_value), asserted_cycles=2
+                        )
+                    # Prove recovery with a complete checked job after each rejection.
+                    await run_code_owned_operation_case(
+                        dut, clock_name, operation, cases[0], timeout_cycles=timeout_cycles,
+                    )
+                    completed += 1
             output_transfer_count = sum(
                 _expected_elements(binding, operation.get("dimensions", {}))
                 for binding in operation.get("outputs", [])

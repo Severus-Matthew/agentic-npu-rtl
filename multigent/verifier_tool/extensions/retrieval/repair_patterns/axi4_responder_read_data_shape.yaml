@@ -1,0 +1,10 @@
+api: multigent.verifier_tool.protocol.stimulus.drivers.axi4_outstanding.serve_axi4_protocol_transactions
+source_match: runtime_diagnostic
+exception_type: Axi4OutstandingDriveError
+detail_pattern: 'AXI4 responder read_data expects one scalar word per beat; received a collection'
+source_designs: [wbm2axisp, wishbone_pipelined_to_axi4]
+symptom: The AXI4 responder receives a collection where it needs the data word for one read beat.
+applies_when: The responder identifies a collection supplied to read_data or returned by its read callback.
+confirm: Inspect the policy at the named responder call. A read callback receives the accepted request with its beat_address and the zero-based beat index.
+repair: Supply an integer for a constant data word or use a callback that selects one word from the reference memory by the accepted beat address. For burst-local test data, bind the array to the matching request before indexing the current beat.
+limit: Keep the contract's byte lanes, request identity, burst ordering, and independent expected payload checks.

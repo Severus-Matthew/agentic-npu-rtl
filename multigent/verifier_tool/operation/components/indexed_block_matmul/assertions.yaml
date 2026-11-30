@@ -1,0 +1,14 @@
+external_invariants: [block.padding_zero, block.duplicate_tile_equal]
+feature_checks:
+  dimensions: [fixed operand and work-slot shapes agree with the declared block geometry]
+  block_selection: [accepted block indices select exactly their declared output tiles; inactive work slots use explicit zero padding]
+  block_mapping: [each result is associated with its work slot and original logical row and column]
+  block_tails: [invalid tail lanes emit the declared zero padding and never read another logical row]
+  block_reduction: [increasing-depth reduction visits every contribution once with the declared per-add conversion; key blocks do not accumulate into each other]
+required_properties:
+  oracle_equivalence:
+    applies_when: always
+    check: Every output slot and value matches the independent indexed block oracle; stream accounting is owned by the protocol and lifecycle campaign.
+  observation_boundary:
+    applies_when: block tags or addresses are externally visible
+    check: The reusable block-record checker rejects missing duplicate unexpected or mismatched destinations; do not claim internal scheduler observation from final values alone.

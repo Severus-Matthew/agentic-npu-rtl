@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +20,7 @@ from multigent.agents.architect import ArchitectAgent
 from multigent.agents.debugger import DebuggerAgent
 from multigent.agents.rtl_generator import RTLGeneratorAgent
 from multigent.agents.verifier import VerifierAgent
-from multigent.intake.request_builder import WORKSPACE_ROOT, build_rtl_context
+from multigent.intake.request_builder import WORKSPACE_ROOT, build_rtl_context, refresh_verification_context
 
 from .architect_node import make_architect_node
 from .debugger_node import make_debugger_node
@@ -36,9 +37,10 @@ from .rtl_node import make_rtl_generator_node
 from .state import HardwareDesignState
 from .ppa_node import synthesis_node, make_ppa_node, route_after_synthesis, route_after_ppa
 from .artifacts import guarded, verification_repair_node, final_report_node, diagnostic_node
-from .verification_tools_node import verification_tools_node
+from .verification_tools_node import PinnedRTLInputs, verification_tools_node
 from .verifier_node import make_verifier_node
 from .verifier_review_node import make_verifier_review_node
+from .stimulus_closure import stimulus_repair_node, stimulus_closure_handoff_node
 
 
 def _repair_exhausted_node(state: HardwareDesignState) -> dict[str, Any]:
@@ -92,6 +94,8 @@ def build_workflow_graph(
     verifier_review_agent: Any | None = None,
     debugger_agent: DebuggerAgent | None = None,
     ppa_agent=None,
+    pinned_rtl: PinnedRTLInputs | None = None,
+    allow_pinned_debugger: bool = False,
 ):
     """Compile the deterministic evidence-driven multi-agent workflow."""
 
@@ -106,11 +110,14 @@ def build_workflow_graph(
     # Keep the legacy injection argument and node name for saved-state/API
     # compatibility. The node is now a code-only gate and never invokes the agent.
     add_node("verifier_review", make_verifier_review_node(verifier_review_agent))
-    add_node("verification_tools", verification_tools_node)
+    add_node("verification_tools", verification_tools_node if pinned_rtl is None
+             else partial(verification_tools_node, rtl_inputs=pinned_rtl))
     add_node("debugger", make_debugger_node(debugger_agent))
     add_node("synthesis", synthesis_node)
     add_node("ppa_optimizer", make_ppa_node(ppa_agent))
     add_node("verification_repair", verification_repair_node)
+    add_node("stimulus_repair", stimulus_repair_node)
+    add_node("stimulus_closure_handoff", stimulus_closure_handoff_node)
     add_node("final_report", final_report_node)
     add_node("diagnostic_probe", diagnostic_node)
     add_node("repair_exhausted", _repair_exhausted_node)
@@ -127,11 +134,19 @@ def build_workflow_graph(
     builder.add_conditional_edges("synthesis", safe_route(route_after_synthesis))
     builder.add_conditional_edges("ppa_optimizer", safe_route(route_after_ppa))
     builder.add_conditional_edges("verification_repair", safe_route(lambda state: "verifier"))
+    builder.add_conditional_edges("stimulus_repair", safe_route(lambda state: "verifier"))
+    builder.add_edge("stimulus_closure_handoff", "final_report")
     builder.add_conditional_edges("diagnostic_probe", safe_route(lambda state: "debugger"))
     builder.add_edge("final_report", END)
     builder.add_edge("repair_exhausted", "final_report")
     builder.add_edge("tool_unavailable", "final_report")
     builder.add_edge("failed", "final_report")
+    # Pinned verification never reaches design-writing or synthesis nodes.
+    if pinned_rtl is not None:
+        boundaries = ["architect", "rtl_generator", "diagnostic_probe", "synthesis"]
+        if not allow_pinned_debugger:
+            boundaries.append("debugger")
+        return builder.compile(interrupt_before=boundaries)
     return builder.compile()
 
 
@@ -190,6 +205,13 @@ def main() -> None:
     parser.add_argument("--max-ppa-iterations", type=int, default=3)
     parser.add_argument("--max-verifier-revisions", type=int, default=2)
     parser.add_argument(
+        "--simulation-feedback", choices=("debugger", "verifier"),
+        help="Send simulation failures and coverage gaps to Debugger by default. "
+             "Use verifier for local Verifier repair without a Debugger call.",
+    )
+    parser.add_argument("--max-stimulus-repair-iterations", type=int, default=5,
+        help="Simulation-feedback attempts per RTL candidate in verifier mode (default: 5).")
+    parser.add_argument(
         "--verification-only",
         action="store_true",
         help=(
@@ -211,7 +233,7 @@ def main() -> None:
     import re
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", args.run_id):
         parser.error("run-id must be a safe filename component")
-    if min(args.max_ppa_iterations, args.max_verifier_revisions) < 0 or args.vivado_timeout <= 0:
+    if min(args.max_ppa_iterations, args.max_verifier_revisions, args.max_stimulus_repair_iterations) < 0 or args.vivado_timeout <= 0:
         parser.error("Invalid iteration or timeout budget")
 
     if args.max_architecture_revisions < 0:
@@ -236,6 +258,8 @@ def main() -> None:
         "ppa_iteration": 0,
         "max_ppa_iterations": args.max_ppa_iterations,
         "max_verifier_revisions": args.max_verifier_revisions,
+        "max_stimulus_repair_iterations": args.max_stimulus_repair_iterations,
+        "simulation_feedback_mode": args.simulation_feedback or "debugger",
         "verification_only": args.verification_only,
         "max_diagnostic_iterations": 2,
         "diagnostic_iteration": 0,
@@ -255,6 +279,23 @@ def main() -> None:
             parser.error("Resume must use the exact original request and run-id")
         initial.update(saved)
         initial.update(status="RUNNING", orchestration_error=None)
+        initial["simulation_feedback_mode"] = (
+            args.simulation_feedback or saved.get("simulation_feedback_mode", "debugger")
+        )
+        prior_context = saved.get("verification_context") or {}
+        if (initial["simulation_feedback_mode"] == "debugger"
+                and prior_context.get("stimulus_first_baseline")
+                and (saved.get("verifier_result") or {}).get("status") == "VERIFICATION_READY"):
+            # Recheck the persisted candidate when switching away from a saved
+            # local repair, without submitting its queued Verifier prompt.
+            initial.update(
+                verification_context=refresh_verification_context(initial),
+                verifier_status="VERIFICATION_READY", verifier_review_status="PENDING",
+                verifier_review_hashes={}, verification_status="PENDING", needs_regression=True,
+                debugger_status="",
+                stimulus_closure={**(saved.get("stimulus_closure") or {}), "active": False},
+                history=[*saved.get("history", []), {"stage": "simulation_feedback", "status": "DEBUGGER"}],
+            )
         completed_architecture_versions = [
             int(event.get("architecture_version", 0))
             for event in saved.get("history", [])
@@ -275,6 +316,9 @@ def main() -> None:
         )
         initial["max_verifier_revisions"] = min(
             int(saved.get("max_verifier_revisions", 0)), args.max_verifier_revisions
+        )
+        initial["max_stimulus_repair_iterations"] = min(
+            int(saved.get("max_stimulus_repair_iterations", 5)), args.max_stimulus_repair_iterations
         )
         if args.verification_only:
             initial["verification_only"] = True
@@ -316,7 +360,11 @@ def main() -> None:
         + 4 * args.max_repair_iterations
         + 5 * args.max_ppa_iterations
         + 4 * args.max_verifier_revisions
+        + 4 * args.max_stimulus_repair_iterations * (
+            1 + args.max_repair_iterations + args.max_ppa_iterations + args.max_architecture_revisions)
         + 6
+        + (1 + args.max_architecture_revisions + args.max_repair_iterations + args.max_ppa_iterations)
+        * (5 * args.max_stimulus_repair_iterations + 2)
     )
     final_state = graph.invoke(initial, {"recursion_limit": recursion_limit})
     print(

@@ -1,13 +1,43 @@
 # Verifier-authored feature extensions
 
+An extension fills a capability that the tool cannot provide for a particular
+contract. The Architect supplies a [request](extension_request.schema.json)
+with the required semantics and observations. The Verifier returns a
+[bundle](extension_bundle.schema.json) with executable sources, checks, and
+coverage. Start with the [current flow](#current-flow) to see the handoff and
+ownership boundaries.
+
 ## Structure-aware RAG
 
 Unsupported features receive same-domain analogues retrieved from the checked-in
-protocol, lifecycle, operation, and lifecycle-policy pools. Exact ID/tag matching
+normalized protocol, lifecycle, and operation feature catalogs. Exact ID/tag matching
 still runs first. Retrieval ranks only the residual extension by scope, temporal
 behavior, evidence terminology, and reusable implementation shape. Retrieved
 entries are advisory and cannot change the frozen contract or earn coverage credit.
 See [`retrieval/README.md`](retrieval/README.md).
+
+Independent of retrieval, [`scaffolds.py`](scaffolds.py) provides a default
+execution assembly pattern and a syntax-valid operation writing skeleton in
+initial-generation, source-repair and review-patch prompts. ON and OFF receive
+identical patterns, even when no relevant analogue exists. The operation
+example separates the independent reference, observed-result assertion,
+measured-bin classifier and real stimulus. Its missing implementations raise;
+it is neither a new primitive nor a substitute for an executable numerical or
+public-validity contract. Do not fill retrieval slots with unrelated mathematics
+just to provide formatting: the non-retrieved scaffold serves that purpose.
+
+Retrieval defaults to ON and can be disabled independently of domain-by-domain
+generation. See [`../GENERATION_MODES.md`](../GENERATION_MODES.md) for switches,
+budget accounting and the distinction between a valid fragment and final readiness.
+
+The full generated monitor block is checked for exact integrity before it is
+separated from authored source. Authored tests are then checked independently
+for the public `@contract_coverage()` decorator, its order, and a positive finite
+literal timeout, including when an automatic campaign supports all built-ins.
+Only the first module containing the validated automatic campaign may be an
+otherwise test-free carrier; other modules still need real instrumented tests.
+Private tool decorators, modified generated blocks, decorator shadowing, manual
+monitor starts, and direct monitored-clock writes are not exemptions.
 
 Executable reuse is resolved separately by the checked-in
 [`components/`](../components/README.md) registry. The extension worklist names
@@ -92,26 +122,37 @@ interface contract supplied, bundle validation requires those resolved feature
 IDs in `reuse.based_on_features`; the persisted extension manifest includes the
 same tool-owned resolution.
 
+Incomplete static semantic proofs are nonblocking advisories. This includes
+call-graph and observation-provenance recognition, exact per-wrapper scenario execution,
+named-bin assertions, temporal-witness proof and public-output-read recognition.
+The following describes authoring guidance, not mandatory static proof. Missing
+runtime hits are stimulus feedback; they do not by themselves invalidate a
+meaningful reachable predicate. Hard checks retain schema/source/ABI errors,
+tautologies and provably constant implementations. Semantic quality requires
+independent review and legal positive/near-miss predicate self-checks; structural
+or execution PASS alone does not establish it.
+
 The authoring validator also applies an anti-placeholder gate to
 `verifier_python` and `protocol_driver` implementations. A custom assertion must
 contain an observable decision, a coverage sampler must return data-dependent
-evidence, and stimulus must be async and await executable work. For actual Verifier
-output, the stricter `require_runtime_evidence` mode additionally rejects fabricated
-literal observations, ignored Boolean checker returns, discarded coverage samples,
-unused behavior-shaping parameters, and stimulus that only waits on a trigger without
-driving the DUT or delegating to a real driver. Temporal requests must consume a
+evidence, and stimulus must drive executable work. The `require_runtime_evidence`
+checks report incomplete dataflow, call-graph, parameter and temporal proofs as
+advisories. Direct literal stubs, known tautologies and concrete schema/ABI errors
+remain blocking; unknown helper/callback behavior requires execution and semantic
+review rather than a presumption of fabricated evidence. Temporal requests should consume a
 simulator-derived cycle trace/counter or implement a stateful monitor; reading one
 instantaneous snapshot is insufficient. Coverage code must classify the exact bin
-names declared in the bundle, and a reachable test must require a declared bin from
-observed evidence rather than merely checking the sampler's return type. Temporal
+names declared in the bundle. Do not require a runtime bin hit with an assertion;
+record only hits supported by evidence, including an empty set. Temporal
 stimulus must use its declared cycle/window parameter to shape a schedule; assigning a
-parameter to `_` is treated as unused. Every declared scenario must be called with its
-exact parameter values. A temporal DUT monitor must start concurrently before the
+parameter to `_` is an advisory. Unexecuted scenarios are stimulus gaps, not
+proof that predicates or correctness assertions are invalid. A temporal DUT monitor should start concurrently before the
 stimulus, and an output-channel extension must start a code-owned campaign/driver (or
 drive the required non-target inputs) so the DUT can produce the observed VALID. A
 standalone cocotb extension test must start every independently driven Clock it uses
 (directly or through a reachable helper), and temporal bin credit requires
-explicit trigger/nonzero-event evidence so an idle trace cannot pass vacuously.
+actual trigger/nonzero-event evidence before awarding a hit; idle traces earn no
+positive hit and do not automatically fail the DUT's correctness assertions.
 Driver delegation may be either a direct `await driver(...)` or the normal concurrent
 cocotb form `task = cocotb.start_soon(driver(...)); await task`; a scheduled passive
 trigger alone is not stimulus. When an assigned reusable background driver remains
@@ -119,8 +160,8 @@ alive across multiple checked scenarios, its declared transport directions remai
 eligible evidence only between its scheduling line and an explicit `kill`, `cancel`,
 or await boundary. This prevents both losing real responder activity at the second
 record and crediting traffic after the task has ended. Checker enforcement may unpack a returned decision and
-assert that decision, and named-bin enforcement may use a statically literal scenario
-table whose loop variable resolves to exact declared bin names.
+assert that decision. Predicate self-checks may use a literal positive/near-miss
+table; pure self-check witnesses must never be credited as DUT coverage.
 `capture_protocol_event_trace(...)` is the one intentional coroutine-delegation
 boundary: pass its stimulus coroutine unawaited so the helper can start observation
 before it awaits the stimulus. The structural validator recognizes that exact awaited
@@ -165,8 +206,8 @@ empty, and omitted forms are rejected with the canonical list shape in feedback.
 For assertion wrappers, that checklist recommends a direct `assert` plus a `True`
 return that the cocotb entry point also asserts. A mapping such as
 `{"passed": ok}` is evidence data, not enforcement. Coverage has the analogous rule:
-the entry point must require an exact declared bin and explicit trigger/nonempty
-evidence rather than merely consuming a returned object.
+the entry point records exact declared bins only when their predicates match the
+evidence. Missing triggers earn no hit and are not automatically assertion failures.
 
 When `capture_protocol_event_trace` supplies extension evidence, pass the stimulus
 coroutine itself; do not await the stimulus inside that argument. The capture helper
@@ -246,23 +287,175 @@ The fields are optional only for compatibility with older coarse
 the unsupported fragment mechanically traceable while known protocol,
 lifecycle, family, and sibling-operation plans remain independently usable.
 
-`multigent/verifier_tool/tool_regression/extensions/rtl/test_extension_scenario_matrix.py` keeps ten intentionally
-diverse local examples at this boundary: compositional GEMM stages, fully
-LLM-owned arithmetic, APB, credit-based flow control, contract-local sideband
-vocabulary, lifecycle replacement/addition, and a mixed three-domain contract.
-`multigent/verifier_tool/tool_regression/extensions/unit/test_extension_scenario_matrix_additional.py` adds fifteen
-non-overlapping cases: runtime shapes, sparse serialization, convolution,
-attention, Wishbone, TileLink, Avalon-MM, Avalon-ST, a contract-local handshake
-role, lifecycle additions and replacements, sibling-operation isolation, and a
-large mixed contract. Together these 25 cases use synthetic Verifier-owned
-Python artifacts and never call an external model.
+## Reusable runtime evidence bridge
 
-Those structural cases are paired with the executable fixture in
-`multigent/verifier_tool/tool_regression/extensions/fixtures/feature_extensions/`. Its fifteen cocotb TB cases
-drive real reference-RTL signals, derive coverage from observed evidence, and
-corrupt one observation per case to prove the checker rejects a false result.
-The fixture README records the direct source/timing audit and the defects found
-on its first simulator run.
+`public_trace_cycle_budget(phases={...}, tail_cycles=3)` sums caller-declared
+setup, repeated transfer/wait, drain and tail bounds plus a priming cycle. It is
+a test-resource budget, not a DUT latency promise or proof of coroutine timing.
+`capture_public_port_trace(..., progress=PublicTraceProgress(...))` optionally
+records caller-labelled phases (`progress.phase('preload')`), observed cycles,
+last public snapshot, and reset-gated transfer/stall counts for explicit
+`handshakes={'input': ('valid_name', 'ready_name')}` and
+`reset_levels={'reset_name': 1}`. All named signals must be captured public
+ports. Progress is included in returned evidence and watchdog exceptions;
+signal changes, phase labels and counts do not themselves establish coverage or
+job completion. Timeout limits are never increased automatically.
+
+`capture_public_port_trace` observes a single rising-edge clock domain before,
+during and after an unstarted stimulus coroutine. It returns flat public-port
+snapshots, without fabricating trigger/transaction fields. It has a finite
+cycle budget, propagates failures, and cancels its observer/worker on failure.
+The caller must still start a Clock, reset the DUT and set a cocotb test timeout.
+Multi-clock relations retain their compiled multi-binding recorder.
+
+`execute_checked_ready_valid_job` activates one supported serialized operation,
+uses the existing canonical golden/field packing, waits for observed completion
+after output retirement, and records the job only then. It supports bounded
+first-input-before-command or output-stall schedules. It does not implement an
+unknown temporal assertion or classifier. Exact unshadowed imports of this
+tested composite may satisfy its source/sink/accepted-command dependencies;
+generated code cannot invent a delegation through its own manifest or wrapper.
+
+Both helpers and their mechanical usage guide are available with RAG ON and OFF.
+Optional catalog references may retrieve them, but exact schemas, evidence
+requirements, trigger checks and legal required bins remain unchanged. No test
+fixture or previous model response is indexed. Ordinary mutable traces not
+recognized by static provenance analysis remain unqualified; the bridge offers
+a checked observation path instead of bypassing that guard.
+
+## Solver-first operation authoring
+
+The Verifier LLM writes the frozen operation's solver representation, including
+legal scalar input bindings, connected native Z3 stage expressions and the
+exact Boolean predicate of every numerical bin. The tool does not infer a DAG
+from arbitrary generated Python. `classifier_profile: llm_extension` is not an
+operation-wide exemption from solving. Reuse supported compiled models first;
+otherwise import `OperationSolverDAG` from `multigent.verifier_tool`.
+
+`model.generate(target, decode=..., replay=...)` executes Z3, extracts input
+values, reconstructs logical input objects and requires an independent concrete
+legality/target check before returning `status="witness"` and `result.stimulus`.
+Use that stimulus with the actual adapter/driver. Keep deterministic random
+inputs too. `model.classify(accepted_values)` uses the same exact predicates
+after independent DUT-output checking; pure solver witnesses never award DUT
+coverage. The caller still owns public transfer capture, job association,
+cardinality and normal coverage recording. The helper is not an automatically
+installed pipeline monitor or proof that the LLM obeyed these authoring rules.
+
+RAG operation prompts contain executable reduction/conversion authoring examples,
+including for novel baseline operations with no extension request. They are
+deduplicated across the design (at most two). Common prompts expose the API in
+either retrieval setting. The examples are not qualified DUT oracles and must
+be adapted to the actual frozen arithmetic and legal constraints.
+
+Fallback is per affected bin/stage and requires the precise unrepresentable
+semantics, reason and alternative validation using `record_solver_fallback` in a
+generated reference module's `SOLVER_FALLBACKS` list. Summarize the limitation in
+the existing `known_verification_gaps` field; this is not a new schema field or
+a coverage-function parameter. An unreviewed
+explanation is not evidence that Z3 modelling is impossible. Solver timeout or
+UNKNOWN remains inconclusive, not a representation gap or UNSAT. UNSAT on a
+subset search cannot prove global unreachability. SAT from a relaxation needs a
+legal concrete witness; its predicates cannot classify real runtime coverage.
+Exact/overapproximate UNSAT is conditional on reviewed model correspondence,
+not permission to delete bins or weaken the contract. Missing specifications
+remain explicit gaps. No new paid LLM evaluation has been performed merely by
+adding these APIs/examples.
+
+### Required Z3 assessment answer
+
+For LLM-owned numerical operations, initial generation and both source-repair
+paths must include a module-level literal `Z3_ASSESSMENT` in a generated
+`reference/*.py` file. No API response-schema field is added:
+
+```python
+Z3_ASSESSMENT = {
+    "exact_operation_name": {
+        "status": "implemented",
+        "reason": "Why the required arithmetic/targets are representable",
+        "evidence": "Actual model/stimulus file and functions, plus available solve/replay evidence",
+    }
+}
+```
+
+Allowed statuses are `implemented`, `partial`, `unsupported`, and `blocked`.
+Partial/unsupported entries identify the affected stages/targets and the exact
+limitation; blocked entries distinguish missing contract facts or inconclusive
+solving from mathematical impossibility. Include attempts/results and alternative
+validation in reason/evidence. UNSAT is not an encoding limitation, and timeout
+is not proof of impossibility.
+
+The deterministic gate checks presence, literal structure, exact operation names,
+allowed status and nonempty reason/evidence. Missing/malformed reports receive
+ordinary repair feedback to implement Z3 or explain the specific impediment with
+evidence. This is intentionally a lightweight declaration check, not another
+heuristic proof of arbitrary Python semantics. Nonempty evidence may still be
+wrong and must be reviewed; a self-declared implementation is not execution proof.
+Accepted declarations are saved to `verification/z3_assessment.json` with
+`implementation_verified=false` and `feasibility_verified=false`. They do not
+award coverage, waive bins, or establish semantic-quality PASS. Protocol/lifecycle
+fragments, disabled operation scope and already tool-owned numerical models do
+not require a solver report.
+
+### Import and observation-connection authoring
+
+Initial generation, complete-source repair and local-patch prompts include the
+public helper imports and a custom sampling-connection example. Use only the
+helpers needed by the implementation; no universal import list is mandatory.
+The source preflight checks demonstrably missing `multigent.verifier_tool`
+modules/exports without executing candidate code, and suggests a known public
+import where available. It does not inspect third-party/generated-local imports
+or turn optional import fallbacks/type-only imports into errors.
+
+Novel operation points still need `OPERATION_SAMPLING_BINDINGS` as a literal
+list of records with exact operation/point IDs. A custom observer is named by a
+string, not stored as a Python function object. Existing extraction errors now
+include this ABI's repair example. Code-owned points remain exempt. These
+changes improve diagnostics; they neither add coverage obligations nor infer
+arithmetic from names.
+
+`OperationSolverDAG` validates expression nodes once across all roots, including
+shared branches. It preserves undeclared-symbol, uninterpreted-function and
+quantifier rejection without repeatedly expanding a shared DAG into a tree.
+
+### Contract-local logical I/O and checked-job comparison
+
+For a declared `serialization.kind=llm_extension` on a ready/valid object, the
+test module may register `OPERATION_IO_DECODERS` as a list of records containing
+the exact `operation`, `data_object` and string `decoder` name. The named
+synchronous function has signature `(events, binding, dimensions)`. It receives
+immutable copies of captured public transfers and contract metadata, never the
+planned stimulus, expected result, DUT handle or tracker. It returns exactly
+`{"values": <logical integer values>, "consumed_events": len(events)}`.
+
+Register every affected input and output in the owning test module; importing
+the function from a reference helper is supported. Values are checked against
+the declared integer type. The runtime compares logical inputs with actual
+decoded accepted inputs and observed outputs with actual decoded accepted
+outputs exactly. Shape/cardinality and extra traffic are not covered by numeric
+tolerance. All events must be accounted for. Missing decoders still fail with
+an explicit repair diagnostic; no layout is guessed and no planned-value fallback
+is allowed. Decoder semantics and its consumption claim remain LLM-owned and
+require independent review; this ABI is not proof that arbitrary custom code is
+correct. Native-memory/public-trace transports use the separate executable
+`VERIFIER_COMPONENTS` / `OPERATION_IO_ADAPTERS` observation-adapter path described
+in `../components/README.md`; they do not require invented ready/valid channels.
+Other custom drivers/adapters reuse existing components through the same local
+registry. Existing memory job drivers accept preloaded adapter instances, so
+changing encoding need not replace the wire driver. Pipeline monitors and the
+central comparison/ledger remain installed.
+
+The central check uses the frozen raw-LSB policy on logical numeric outputs,
+defaulting to exact comparison. Functional checked records contain inputs only
+in `stimulus` and outputs only in `expected`/`observed`; status/framing assertions
+remain separate. Novel arithmetic is not accidentally dispatched to a catalog
+golden evaluator. Catalog arithmetic keeps its independent recomputation.
+
+Verification-plan findings outside the source/coverage-leaf patch ABI now route
+to one ordinary full-artifact generation request, within the same external
+budget. They do not permit editing a fictional JSON file or silently deleting
+unemitted tests. The ordinary per-process exception, structured failure evidence
+and bounded stdout/stderr are retained when cold-run results are aggregated.
 
 ## Explicit non-goals
 

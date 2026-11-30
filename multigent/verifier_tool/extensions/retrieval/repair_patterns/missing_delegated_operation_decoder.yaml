@@ -1,0 +1,11 @@
+api: multigent.verifier_tool.contract_coverage
+source_match: runtime_diagnostic
+exception_type: ProtocolAdapterError
+detail_pattern: >-
+  .+llm_extension serialization needs OPERATION_IO_DECODERS = .+Decode every captured public transfer in contract order; no layout inference or planned-value fallback\.
+source_designs: [mase_rmsnorm, mase_rmsnorm_flat, mase_softermax_flat, mase_softermax_o09r1, rms_norm_2d, softermax]
+symptom: A checked job reaches a delegated ready/valid serialization without a registered decoder for one data object.
+applies_when: The adapter identifies the missing operation and data object when consuming accepted traffic.
+confirm: Check the frozen serialization, the exact object name, and the decoder registration in the module that calls the checked-job recorder.
+repair: Register a synchronous decoder for the named object in that test module. Unpack the captured event value with the frozen lane order and signedness, and return the logical values and number of consumed events. Test distinct lane values and use separate bindings where input and output encodings differ.
+limit: Bind delegated ready/valid serialization through this API. Other transports require their declared observation adapters.

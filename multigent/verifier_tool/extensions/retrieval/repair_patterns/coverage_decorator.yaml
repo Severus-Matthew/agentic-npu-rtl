@@ -1,0 +1,13 @@
+api: multigent.verifier_tool.contract_coverage
+source_match: validation
+detail_pattern: >-
+  \bCocotb test \w+ must (?:use @contract_coverage\(\)|call @contract_coverage\(\) with no positional or keyword arguments|place @contract_coverage\(\) below @cocotb\.test\(\))
+source_designs: []
+symptom: A Cocotb test uses the contract coverage decorator incorrectly.
+applies_when: The instrumentation validator reports a missing decorator, decorator arguments, or incorrect decorator order.
+confirm: Inspect the failing test's decorators and verify contract_coverage is imported from the public verifier tool.
+repair: >-
+  Place @contract_coverage() directly below @cocotb.test() or below the test
+  decorator within the same stack. Call it once with no arguments. Validate
+  the test and verify that the generated monitor executes during simulation.
+limit: The pipeline installs the obligations. Correct decorator wiring does not establish a hit by itself.

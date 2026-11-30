@@ -1,5 +1,11 @@
 # Feedback to Debugger
 
+Use `execution_failure_feedback` to project simulator failure records and
+bounded logs into a Verifier repair prompt. Use the builders below when a
+consumer needs the reusable Verifier-owned Debugger payload, including frozen
+sources. [Debugger integration](../DEBUGGER_INTEGRATION.md) explains how the
+workflow routes each form.
+
 This folder owns only the Verifier-provided portion of a Debugger handoff. It has
 no dependency on LangGraph, API agents, workspace paths, Architect, RTL Generator,
 or Debugger internals.

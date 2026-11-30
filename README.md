@@ -55,7 +55,7 @@ Verified RTL is handed to the external Synopsys integration. PPA/timing/area/pow
 
 ## Current executable pipeline
 
-The complete LangGraph workflow, Delta environment instructions, isolated run and
+The complete LangGraph workflow, isolated run and
 resume commands, deterministic Vivado handoff, optimization gates and limitations
 are documented in [multigent/README.md](multigent/README.md). Vivado is optional for
 functional verification but required for PPA evaluation and final SUCCESS.

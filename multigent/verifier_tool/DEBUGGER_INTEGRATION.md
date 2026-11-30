@@ -1,5 +1,10 @@
 # Debugger-side evidence: what `verifier_tool` provides
 
+Use this page when simulation exposes a failure or leaves required bins
+unhit. The [workflow section](#workflow-and-retrieval) describes the production
+handoff and return path. The payload reference documents the reusable
+library for consumers that assemble their own Debugger input.
+
 This document describes the one piece of `verifier_tool` that produces
 evidence for a failure-diagnosis consumer: the
 [`feedback_to_debugger/`](feedback_to_debugger/README.md) package. It states
@@ -95,14 +100,33 @@ last `2 * limit // 3` characters around a
 keep their last 128 entries (tuples come back as lists); mappings are bounded
 recursively. It only bounds the returned copy; it does not read or write files.
 
-## How it is currently used
+## Workflow and retrieval
 
-Nothing in `multigent/` other than
-[`multigent/verifier_tool/tool_regression/integration/test_debugger_feedback_builder.py`](tool_regression/integration/test_debugger_feedback_builder.py)
-calls these four functions today (checked by grep), and
-`multigent/agents/debugger.py` imports nothing from `verifier_tool`. The package
-is an available surface, not a wired dependency. The same statement holds in the
-other direction: `verifier_tool` never calls a Debugger.
+The default workflow sends simulation failures and measured gaps to
+`DebuggerAgent`. Its own adapter loads the coverage report, hit counts, solver
+reachability and recent checked stimuli. It combines these with the frozen
+contract, Verifier source and current RTL under the Debugger role skill. A passing
+simulation with a coverage gap can finish with `COVERAGE_REVIEW_COMPLETE`.
+
+Debugger determines the repair destination using its role skill and evidence.
+When it returns a TB defect to Verifier, the workflow supplies the simulator's
+structured failure records, source locations and bounded logs through the public
+`verifier_tool.execution_failure_feedback()` API. The local Verifier-feedback mode
+uses the same API for direct repair. Verifier searches for usage examples and
+matching repair patterns with the measured evidence and its own source when
+retrieval is enabled. Full simulator logs remain in versioned run artifacts.
+
+A Debugger referral also carries one `verifier_findings` entry per supported
+defect. Each entry identifies the checker, golden model, driver, infrastructure,
+coverage predicate, sampling, or stimulus target and recommends a local fix.
+The workflow verifies the source location or predicate identity and resolves the
+cited simulator evidence before converting the entries into the same `findings`
+format used by the deterministic artifact gate. Other measured gaps stay in the
+coverage evidence. Verifier independently checks the diagnosis and submits the
+normal bounded patch, which goes through the gate and full regression.
+
+The standalone `build_verifier_debugger_feedback` function is available for
+other consumers. The current Debugger reads evidence through its own adapter.
 
 ## Where details are
 

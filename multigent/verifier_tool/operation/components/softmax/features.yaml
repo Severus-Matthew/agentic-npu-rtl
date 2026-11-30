@@ -1,0 +1,10 @@
+aliases: [softmax, fixed_point_softmax, row_softmax]
+optional_concepts: {}
+baseline_concepts: [dimensions, row_patterns, mask_patterns, exp_domain, normalization]
+starter_bins:
+  dimensions: [fixed_shape]
+  row_patterns: [uniform, tied_maximum, unique_maximum, all_negative, mixed_sign, distinct_rows]
+  mask_patterns: [unmasked, singleton, partial, fully_masked, masked_maximum, masked_zero]
+  exp_domain: [zero_delta, interior_delta, last_lut_entry, clipped_delta]
+  normalization: [zero_probability, positive_probability, rounded_division, exact_division, tiny_positive_weight_zero]
+feature_groups: {}

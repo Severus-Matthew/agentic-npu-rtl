@@ -14,8 +14,9 @@ one executable expected behavior, it asks Architect before initial RTL generatio
 Architect alone decides whether to patch the contract or confirm that the existing
 contract is already clear. Gate findings return only to Verifier. Failures go to Debugger, then constrained RTL
 repair, high-confidence independent verification-infrastructure repair, or an
-explicit terminal failure; Debugger never changes or escalates the contract.
-A functional PASS proceeds to the deterministic external Vivado adapter, then PPA
+explicit terminal failure. Passing runs with measured unhit bins also go to Debugger
+for coverage review. A functional PASS with completed review proceeds to the
+deterministic external Vivado adapter, then PPA
 Optimizer and, when justified, RTL optimization → full regression → Vivado again.
 LangGraph owns every transition and retry budget. Agents only return structured
 artifacts; they do not invoke each other.
@@ -54,18 +55,29 @@ python -m multigent.orchestration.graph \
 
 `NPU_WORKSPACE_ROOT` defaults to `multigent/workspace` for compatibility. Use an
 empty, dedicated directory for a new run. Do not run two processes in one workspace.
-The existing dense-gemm-008 workspace is not required by the new benchmark.
 
-Delta's current Conda Verilator uses unavailable Conda compiler tools. The validated
-local environment is:
+### Simulation feedback
 
-```bash
-export PATH="$PWD/.venv/bin:/u/mjha1/.local/verilator-env/bin:$PATH"
-export MAKEFLAGS="CXX=g++ LINK=g++ AR=ar"
-```
+The default is `--simulation-feedback debugger`. Debugger receives execution
+failures and measured unhit bins, including when cocotb passed. It uses its role
+skill, frozen artifacts, current RTL, coverage counts and checked stimulus ledger
+to diagnose the result. A coverage gap alone preserves the execution PASS and
+cannot authorize RTL edits. A confirmed testbench defect can return to Verifier
+through the ordinary repair budget. The workflow attaches the simulator's measured
+failure records and bounded logs through the same `execution_failure_feedback()`
+API used in local mode. Verifier uses that evidence for retrieval when enabled.
 
-This selects the installed system compiler/archiver. The runner also puts the active
-Python executable's directory first for Verilator's Python build helpers.
+Select `--simulation-feedback verifier` to route simulation diagnostics, bin
+definitions, hit counts and stimulus history directly to Verifier. Set the
+repair budget with `--max-stimulus-repair-iterations`. With RAG enabled, that
+evidence also drives retrieval. Rejected patches consume the same bounded budget, and
+each accepted patch goes through the artifact gate and a full rerun. Remaining
+misses and execution failures are recorded in the local report at exhaustion.
+This mode makes no Debugger call.
+
+Resume keeps the saved feedback mode unless the flag is supplied again. Older
+checkpoints without a mode use the Debugger default. Execution status, semantic
+predicate quality and runtime coverage closure remain separate.
 
 Resume using the **exact original request and run-id**, with the same workspace:
 
@@ -177,18 +189,16 @@ RTL is identified separately from the latest working candidate.
 - `reports/final.json` and `reports/final.md`: status, selected artifact, errors and limitations.
 
 ```bash
-# Fast tool checks
-python -m multigent.verifier_tool.tool_regression.run_all --quick
-
-# Complete regression, including generated-TB RTL fixtures, the HLS baseline,
-# all named HLS RTL mutants, and all HLS driver faults
-python -m multigent.verifier_tool.tool_regression.run_all
+NPU_AGENT_OFFLINE=1 .venv/bin/python -m pytest -q
 ```
+
+Offline verifier development materials are kept in the Git-ignored
+`multigent/verifier_dev` directory.
 
 Fixtures cover non-GEMM roles, negative adapter/report/provenance cases, independent
 Verifier state projection, bounded repair, protected artifacts and a complete mocked
 LangGraph optimization cycle. The real cocotb smoke test skips only when Verilator
-is absent. No synthetic fixture metric is used as a benchmark PPA result.
+is absent.
 
 API references: [cocotb timing model](https://docs.cocotb.org/en/v2.0.0/timing_model.html),
 [AMD report_timing](https://docs.amd.com/r/2024.1-English/ug835-vivado-tcl-commands/report_timing),

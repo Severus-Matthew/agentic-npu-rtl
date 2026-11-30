@@ -1,0 +1,8 @@
+id: check.atomic_memory_and_reservation
+domains: [protocol]
+query: 'atomic.{0,25}(writeback|memory|response)|read.modify.write|\brmw\b|lr.?sc|\breservations?\b|store.conditional'
+source_designs: [obi_atop_flat, obi_atomic_memory_resolver]
+applies_when: Accepted atomic requests change memory or a load-reserved/store-conditional reservation.
+check: Track independent memory and reservation state from accepted requests and legal commit events. Match each response and writeback to its originating request and check returned data, conditional success, allowed memory updates and response counts.
+stimulus: Use distinct initial and updated data, successful and failed conditional stores, and the permitted overlap of ordinary traffic and atomic writeback. Mutate one writeback or reservation result while keeping the control sequence unchanged.
+limit: Reservation granularity, invalidation, response values, optional writeback, and ordering are contract-specific.

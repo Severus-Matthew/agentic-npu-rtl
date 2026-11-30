@@ -14,6 +14,7 @@ import functools
 import hashlib
 import itertools
 import json
+import linecache
 import os
 import re
 from collections import deque
@@ -28,10 +29,16 @@ from cocotb_coverage.coverage import coverage_db
 from multigent.verifier_tool.orchestration.cocotb_model import ContractCocotbCoverageModel
 from multigent.verifier_tool.pool.diagnostics import blockers_of, summarize_feature_automation
 from multigent.verifier_tool.operation.coverage.sampling import OperationSamplingError, OperationSamplingMonitor
+from multigent.verifier_tool.protocol._shared.address_coverage import address_alignment_bins
+from multigent.verifier_tool.protocol.components.apb.completion_diagnostics import APBCompletionDiagnostics
 from multigent.verifier_tool.protocol.coverage.runtime import ProtocolCoverageMonitor
 from multigent.verifier_tool.lifecycle.coverage.runtime import LifecycleCoverageMonitor
+from multigent.verifier_tool.lifecycle.components.command.legality import command_events_for_attribution
+from multigent.verifier_tool.lifecycle.components.reset.coverage import reset_signal_bins
+from multigent.verifier_tool.lifecycle.components.status.coverage import completion_bins, error_signal_bins
 from multigent.verifier_tool.pool.operation_metadata import (
     ReadyValidCaptureAdapter,
+    ProtocolAdapterError,
     assemble_canonical_job,
     classify_checked_operations,
 )
@@ -39,6 +46,8 @@ from multigent.verifier_tool.pool.role_pool.protocol_semantics import (
     evaluate_protocol_expression,
 )
 from multigent.verifier_tool.operation.stimulus import evaluate_canonical_operation
+from multigent.verifier_tool.components.local import LocalComponentRegistry, ComponentExtensionError
+from multigent.verifier_tool.components.observation import OperationObservationAdapters
 _TRACKER_IDS = itertools.count()
 
 
@@ -197,6 +206,7 @@ class InterfaceCoverageTracker:
             str(item["id"]): dict(item) for item in self.plan.get("obligations", [])
         }
         self.coverage_namespace = f"contract_runtime_{next(_TRACKER_IDS)}"
+        self.solver_reachability: list[dict[str, Any]] = []
         # This is the direct equivalent of elaborating SystemVerilog covergroups:
         # the frozen plan creates concrete cocotb-coverage CoverPoint/CoverCross
         # objects before simulation starts.
@@ -250,6 +260,7 @@ class InterfaceCoverageTracker:
         self._current_test = "unknown_test"
         self._bin_hits_at_last_stimulus: dict[str, int] = {}
         self.assertion_failures: list[str] = []
+        self.execution_failures: list[str] = []
         self._previous_values: dict[str, int] = {}
         self._stall_observations: dict[str, list[int]] = {}
         self._completion_events: dict[str, int] = {}
@@ -265,6 +276,34 @@ class InterfaceCoverageTracker:
         self.reset_epoch = 0
         self._reset_active_previous = False
         self._test_start_samples = 0
+        self.component_registry = LocalComponentRegistry({})
+        self.observation_adapters = OperationObservationAdapters({}, self.component_registry)
+        self._component_test_reports: list[dict[str, Any]] = []
+
+    def bind_components(self, namespace: Mapping[str, Any]) -> None:
+        """Connect only this test's local components; retain all builtin monitors."""
+        self.component_registry = LocalComponentRegistry(namespace)
+        self.observation_adapters = OperationObservationAdapters(namespace, self.component_registry)
+
+    def _consume_observed_objects(self, operation, direction, planned_inputs=None):
+        key = 'inputs' if direction == 'input' else 'outputs'
+        retained = dict(operation)
+        retained[key] = [b for b in operation.get(key, []) if not self.observation_adapters.handles(operation, b)]
+        try:
+            values = (self.protocol_adapter.consume_operation_inputs(retained, planned_inputs)
+                      if direction == 'input' else self.protocol_adapter.consume_operation_outputs(retained))
+            for binding in operation.get(key, []):
+                if self.observation_adapters.handles(operation, binding):
+                    values[str(binding['data_object'])] = self.observation_adapters.decode(operation, binding, direction=direction)
+                    evidence = self.observation_adapters.pending[(str(operation['operation_name']), str(binding['data_object']))]
+                    if binding.get('protocol_profile') == 'ready_valid' and not evidence['retained_input_history']:
+                        required = {int(event['acceptance_event_sequence']) for event in self.protocol_adapter.events.get(str(binding.get('channel', '')), [])}
+                        selected = {int(row['event_sequence']) for row in evidence['source_samples']}
+                        if selected != required:
+                            raise ComponentExtensionError('Custom ready/valid observation adapter must account for exactly all code-owned accepted transfers; extra or missing traffic cannot be hidden by sample selection')
+            return values
+        except ComponentExtensionError as exc:
+            raise CoverageRuntimeError(str(exc)) from exc
 
     def begin_test(self, test_name: str | None = None) -> None:
         """Reset monitor history that must never leak across cocotb tests.
@@ -275,6 +314,9 @@ class InterfaceCoverageTracker:
         failures.
         """
 
+        if self.component_registry.specs or self.component_registry.calls:
+            self._component_test_reports.append({'test': self._current_test, **self.component_registry.report()})
+        self.bind_components({})
         self.operation_monitor.reset()
         self.protocol_adapter.reset()
         self.protocol_coverage_monitor.reset()
@@ -284,6 +326,14 @@ class InterfaceCoverageTracker:
         self._recent_snapshots.clear()
         self._last_snapshot = None
         self._test_start_samples = self.samples
+        # Completion counts are disposition evidence for one test, not global
+        # coverage totals. A failed/aborted previous test must not donate an
+        # unrecorded completion to the next independently reset campaign.
+        self._completion_events.clear()
+        self._completion_count_at_last_record = 0
+        self._reset_active_previous = False
+        if test_name:
+            self._current_test = str(test_name)
 
     def completion_event_count(self, signal_names: Sequence[str]) -> int:
         """Return sampled rising completion events for the selected signals.
@@ -301,9 +351,6 @@ class InterfaceCoverageTracker:
             and str(obligation.get("bindings", {}).get("signal", "")) in selected
         )
         return sum(self._completion_events.get(identity, 0) for identity in obligation_ids)
-        self._reset_active_previous = False
-        if test_name:
-            self._current_test = str(test_name)
 
     def end_test(self) -> None:
         """Reject a vacuous monitor interval, then discard temporal state."""
@@ -417,6 +464,7 @@ class InterfaceCoverageTracker:
         *,
         protocol_obligation_ids: Sequence[str] | None = None,
         sample_shared_domains: bool = True,
+        clock_name: str | None = None,
     ) -> None:
         """Sample one clock domain from an immutable TB-captured observation.
 
@@ -468,6 +516,9 @@ class InterfaceCoverageTracker:
             self.reset_epoch += 1
         if sample_shared_domains:
             self._reset_active_previous = reset_active
+        self.observation_adapters.observe(snapshot, event_sequence=self.samples,
+            reset_epoch=self.reset_epoch, reset_active=reset_active, clock_name=clock_name)
+        if sample_shared_domains:
             try:
                 for obligation_id, bin_name in self.lifecycle_coverage_monitor.sample(
                     snapshot, reset_active=reset_active
@@ -483,7 +534,6 @@ class InterfaceCoverageTracker:
             # source is allowed to withdraw valid and payload without completing
             # the pre-reset handshake.
             if sample_shared_domains:
-                self.operation_monitor.reset()
                 self.protocol_adapter.reset()
             self.protocol_coverage_monitor.reset()
         elif sample_shared_domains:
@@ -588,7 +638,7 @@ class InterfaceCoverageTracker:
                 self._assertion_failure(
                     "tb.contract_generated_protocol", str(exc), snapshot=snapshot
                 )
-        self.operation_monitor.reset()
+        self.operation_monitor.reset(preserve_reset_observers=True)
         self.protocol_adapter.reset()
         self.protocol_coverage_monitor.reset()
         try:
@@ -728,9 +778,15 @@ class InterfaceCoverageTracker:
             raise CoverageRuntimeError(
                 "extension coverage hits must be a list, tuple, or set of bin names"
             )
-        obligation_id = f"extension.{str(request_id).strip()}"
-        obligation = self.obligations.get(obligation_id)
-        if not obligation or obligation.get("template") != "extension_coverpoint":
+        identity = str(request_id).strip()
+        # A request ID can also be an operation coverpoint ID. It only names
+        # an extension directly when the resolved obligation has that template.
+        obligation_id = identity
+        obligation = self.obligations.get(obligation_id, {})
+        if obligation.get("template") != "extension_coverpoint":
+            obligation_id = f"extension.{identity}"
+            obligation = self.obligations.get(obligation_id, {})
+        if obligation.get("template") != "extension_coverpoint":
             raise CoverageRuntimeError(
                 f"No required extension coverage obligation for {request_id!r}"
             )
@@ -768,6 +824,9 @@ class InterfaceCoverageTracker:
             raise CoverageRuntimeError(
                 "record_stimulus stimulus_kind must be directed or randomized"
             )
+        if (stimulus_kind == "randomized"
+                and self.plan.get("requirements", {}).get("randomized_stimulus_enabled") is False):
+            raise CoverageRuntimeError("Randomized stimulus is disabled by this run's verification policy")
         if not isinstance(stimulus, Mapping) or not isinstance(expected, Mapping):
             raise CoverageRuntimeError(
                 "record_stimulus stimulus and expected must be mappings"
@@ -780,6 +839,7 @@ class InterfaceCoverageTracker:
         )
         captured_channels = self.protocol_adapter.snapshot()
         captured_events = self.protocol_adapter.event_snapshot()
+        self.observation_adapters.pending.clear()
         pending_command_events: dict[str, list[dict[str, Any]]] = {}
         external_assertion_checks: dict[str, list[str]] = {}
         if operation_metadata is not None and operations:
@@ -794,10 +854,10 @@ class InterfaceCoverageTracker:
                 item = metadata_by_name.get(operation_name)
                 if item is not None:
                     accepted_stimulus.update(
-                        self.protocol_adapter.consume_operation_inputs(item, stimulus_value)
+                        self._consume_observed_objects(item, 'input', stimulus_value)
                     )
                     accepted_outputs.update(
-                        self.protocol_adapter.consume_operation_outputs(item)
+                        self._consume_observed_objects(item, 'output')
                     )
             planned_evidence = classify_checked_operations(
                 operation_metadata,
@@ -832,14 +892,9 @@ class InterfaceCoverageTracker:
                     accepted_commands = [
                         event
                         for command in command_channels
-                        for event in captured_events.get(
-                            str(command.get("channel", "")), []
+                        for event in command_events_for_attribution(
+                            command, captured_events.get(str(command.get("channel", "")), []),
                         )
-                        # An accepted illegal command is a checked lifecycle
-                        # error, not the start of the following recovery job.
-                        if not command.get("legal_values")
-                        or int(event.get("payload", event.get("value", -1)))
-                        in set(map(int, command["legal_values"]))
                     ]
                     # A legal next command can handshake immediately after
                     # result retirement, before the Python recorder observes the
@@ -883,47 +938,92 @@ class InterfaceCoverageTracker:
                     and accepted_job is not None
                     and planned_job.inputs != accepted_job.inputs
                 ):
+                    from multigent.verifier_tool.operation.assertion.comparison import logical_integer_values
+                    sizes = {str(binding['data_object']): {
+                        'declared_scalars': len(logical_integer_values(stimulus_value.get(str(binding['data_object']), []))),
+                        'captured_scalars': len(accepted_stimulus.get(str(binding['data_object']), []))}
+                        for binding in item.get('inputs', [])}
                     raise CoverageRuntimeError(
-                        f"TB stimulus differs from role-bound accepted transfers for {operation_name}"
+                        f"TB stimulus differs from role-bound accepted transfers for {operation_name}; input_counts={sizes}. "
+                        "A checked-stimulus record consumes one complete frozen job and all captured evidence since its boundary. "
+                        "Record each awaited job before sending the next; do not submit one frame against a whole buffered batch or "
+                        "reuse consumed results. If batching is part of the frozen operation, represent its complete declared shape."
                     )
-                from multigent.verifier_tool.operation.assertion.external import assert_external_operation_invariants
-                external_assertion_checks[operation_name] = list(
-                    assert_external_operation_invariants(item, accepted_stimulus, accepted_outputs)
-                )
-                trusted_expected = evaluate_canonical_operation(item, accepted_stimulus)
-                selected_expected = {
-                    str(binding["data_object"]): expected_value.get(
-                        str(binding["data_object"])
+                if item.get('arithmetic', {}).get('classifier_profile') == 'llm_extension':
+                    # The frozen contract delegates arithmetic/serialization to
+                    # explicit generated implementations, not the catalog model.
+                    # Still independently bind ALL inputs/outputs to real events.
+                    from multigent.verifier_tool.operation.assertion.comparison import (
+                        logical_integer_values, operation_outputs_match,
                     )
-                    for binding in item.get("outputs", [])
-                }
-                selected_observed = {
-                    str(binding["data_object"]): observed_value.get(
-                        str(binding["data_object"])
+                    for binding in item.get('inputs', []):
+                        name = str(binding['data_object'])
+                        if name not in stimulus_value or name not in accepted_stimulus:
+                            raise CoverageRuntimeError(
+                                f'Missing accepted input object {name!r}; operation={operation_name!r}; '
+                                f'provided_objects={sorted(stimulus_value)}; captured_objects={sorted(accepted_stimulus)}. '
+                                'Operation checked-stimulus records require actual decoded operands and expected/observed output mappings, '
+                                'including after reset recovery. A scenario name or extension_ok Boolean is not operation data. '
+                                'Keep protocol/lifecycle event coverage separate; if recording a recovery computation, supply its real operands and result.')
+                        if logical_integer_values(stimulus_value[name]) != accepted_stimulus[name]:
+                            raise CoverageRuntimeError(f'TB stimulus differs from captured decoded inputs for {operation_name}.{name}')
+                    wanted, supplied, captured = {}, {}, {}
+                    for binding in item.get('outputs', []):
+                        name = str(binding['data_object'])
+                        if name not in expected_value or name not in observed_value or name not in accepted_outputs:
+                            raise CoverageRuntimeError(f'Missing checked output object {name!r}')
+                        wanted[name] = logical_integer_values(expected_value[name])
+                        supplied[name] = logical_integer_values(observed_value[name])
+                        captured[name] = accepted_outputs[name]
+                    if supplied != captured:
+                        raise CoverageRuntimeError(f'TB observed mapping differs from captured decoded outputs for {operation_name}')
+                    if not operation_outputs_match(operation_metadata, [operation_name], wanted, captured):
+                        raise CoverageRuntimeError(f'Captured decoded outputs differ from the independent golden for {operation_name}')
+                    external_assertion_checks[operation_name] = [
+                        'captured_extension_inputs_match_stimulus',
+                        'captured_extension_outputs_match_observed',
+                        'contract_numeric_comparison',
+                    ]
+                else:
+                    from multigent.verifier_tool.operation.assertion.external import assert_external_operation_invariants
+                    external_assertion_checks[operation_name] = list(
+                        assert_external_operation_invariants(item, accepted_stimulus, accepted_outputs)
                     )
-                    for binding in item.get("outputs", [])
-                }
-                selected_accepted = {
-                    str(binding["data_object"]): accepted_outputs.get(
-                        str(binding["data_object"])
-                    )
-                    for binding in item.get("outputs", [])
-                }
-                if selected_expected != trusted_expected:
-                    raise CoverageRuntimeError(
-                        f"TB expected values differ from the code-owned numeric profile for {operation_name}; "
-                        f"trusted={trusted_expected!r}, supplied={selected_expected!r}"
-                    )
-                if selected_accepted != trusted_expected:
-                    raise CoverageRuntimeError(
-                        f"role-bound accepted DUT outputs differ from the code-owned numeric profile for {operation_name}; "
-                        f"trusted={trusted_expected!r}, accepted={selected_accepted!r}"
-                    )
-                if selected_observed != selected_accepted:
-                    raise CoverageRuntimeError(
-                        f"TB observed mapping is not the role-bound accepted DUT output for {operation_name}; "
-                        f"supplied={selected_observed!r}, accepted={selected_accepted!r}"
-                    )
+                    trusted_expected = evaluate_canonical_operation(item, accepted_stimulus)
+                    selected_expected = {
+                        str(binding["data_object"]): expected_value.get(
+                            str(binding["data_object"])
+                        )
+                        for binding in item.get("outputs", [])
+                    }
+                    selected_observed = {
+                        str(binding["data_object"]): observed_value.get(
+                            str(binding["data_object"])
+                        )
+                        for binding in item.get("outputs", [])
+                    }
+                    selected_accepted = {
+                        str(binding["data_object"]): accepted_outputs.get(
+                            str(binding["data_object"])
+                        )
+                        for binding in item.get("outputs", [])
+                    }
+                    if selected_expected != trusted_expected:
+                        raise CoverageRuntimeError(
+                            f"TB expected values differ from the code-owned numeric profile for {operation_name}; "
+                            f"trusted={trusted_expected!r}, supplied={selected_expected!r}"
+                        )
+                    from multigent.verifier_tool.operation.assertion.comparison import operation_outputs_match
+                    if not operation_outputs_match(operation_metadata, [operation_name], trusted_expected, selected_accepted):
+                        raise CoverageRuntimeError(
+                            f"role-bound accepted DUT outputs differ from the code-owned numeric profile for {operation_name}; "
+                            f"trusted={trusted_expected!r}, accepted={selected_accepted!r}"
+                        )
+                    if selected_observed != selected_accepted:
+                        raise CoverageRuntimeError(
+                            f"TB observed mapping is not the role-bound accepted DUT output for {operation_name}; "
+                            f"supplied={selected_observed!r}, accepted={selected_accepted!r}"
+                        )
                 for binding in item.get("outputs", []):
                     channel_name = str(binding.get("channel", ""))
                     channel_events = captured_events.get(channel_name, [])
@@ -1020,6 +1120,8 @@ class InterfaceCoverageTracker:
             "covered_bins": newly_covered,
             "operation_samples": [],
             "external_assertion_checks": external_assertion_checks,
+            "local_observation_adapters": self.observation_adapters.evidence(),
+            "component_execution": self.component_registry.report(),
         }
         self.stimulus_records.append(record)
         self._stimulus_by_id[stimulus_id] = record
@@ -1031,6 +1133,7 @@ class InterfaceCoverageTracker:
         # Flush every checked job so a later simulation timeout does not erase
         # already completed stimulus evidence.
         self.write_stimulus_ledger()
+        self.observation_adapters.commit()
         self.protocol_adapter.reset()
         for channel, events in pending_command_events.items():
             self.protocol_adapter.events[channel] = [dict(event) for event in events]
@@ -1056,13 +1159,8 @@ class InterfaceCoverageTracker:
             raise CoverageRuntimeError(
                 f"Reset {signal!r} needs explicit active-high/active-low semantics"
             )
-        self._hit(
-            obligation_id, "asserted" if value == int(active_value) else "deasserted"
-        )
-        if signal in self._previous_values:
-            previous = self._previous_values[signal]
-            if previous == int(active_value) and value != int(active_value):
-                self._hit(obligation_id, "release")
+        for bin_name in reset_signal_bins(value, int(active_value), self._previous_values.get(signal)):
+            self._hit(obligation_id, bin_name)
         self._previous_values[signal] = value
 
     def _sample_completion(
@@ -1074,9 +1172,8 @@ class InterfaceCoverageTracker:
         if value and not previous:
             count = self._completion_events.get(obligation_id, 0) + 1
             self._completion_events[obligation_id] = count
-            self._hit(obligation_id, "observed")
-            if count >= 2:
-                self._hit(obligation_id, "back_to_back")
+            for bin_name in completion_bins(count):
+                self._hit(obligation_id, bin_name)
         self._previous_values[signal] = value
 
     def _sample_error(
@@ -1086,11 +1183,8 @@ class InterfaceCoverageTracker:
         value = int(bool(self._signal(dut, signal)))
         if value:
             self._error_seen.add(obligation_id)
-            self._hit(obligation_id, "asserted")
-        else:
-            self._hit(obligation_id, "inactive")
-            if obligation_id in self._error_seen:
-                self._hit(obligation_id, "recovered")
+        for bin_name in error_signal_bins(value, obligation_id in self._error_seen):
+            self._hit(obligation_id, bin_name)
 
     def _sample_address(
         self, dut: Any, obligation_id: str, bindings: Mapping[str, Any]
@@ -1108,29 +1202,8 @@ class InterfaceCoverageTracker:
         signal = str(bindings["signal"])
         value = self._signal(dut, signal)
         width = self._signal_width(dut, signal, bindings.get("width", 0))
-        if value == 0:
-            self._hit(obligation_id, "minimum")
-        if value > 0 and value % 4 == 0:
-            self._hit(obligation_id, "aligned_interior")
-        if width > 0 and value == (1 << width) - 1:
-            self._hit(obligation_id, "maximum")
-        if (value & 0xFFF) in {0, 1, 0xFFE, 0xFFF}:
-            self._hit(obligation_id, "boundary_neighbor")
-
-    def _sample_axi_boundary(
-        self, dut: Any, obligation_id: str, bindings: Mapping[str, Any]
-    ) -> None:
-        address = self._signal(dut, str(bindings["address"][0]))
-        length = self._signal(dut, str(bindings["length"][0]))
-        size = self._signal(dut, str(bindings["size"][0]))
-        end = address + ((length + 1) << size) - 1
-        end_offset = end & 0xFFF
-        if (address >> 12) != (end >> 12):
-            self._hit(obligation_id, "would_cross_boundary")
-        elif end_offset == 0xFFF:
-            self._hit(obligation_id, "ends_at_boundary")
-        else:
-            self._hit(obligation_id, "ends_before_boundary")
+        for bin_name in address_alignment_bins(value, width):
+            self._hit(obligation_id, bin_name)
 
     def _assertion_failure(
         self,
@@ -1144,6 +1217,8 @@ class InterfaceCoverageTracker:
         self.failure_records.append(
             {
                 "test": self._current_test,
+                "failure_role": "assertion",
+                "failure_kind": "CHECKER_VIOLATION",
                 "check": obligation_id,
                 "detail": detail,
                 "related_signal_names": _related_signal_names(detail, snapshot),
@@ -1153,6 +1228,79 @@ class InterfaceCoverageTracker:
         )
         self.write_report()
         raise CoverageRuntimeError(message)
+
+    def record_test_exception(self, error: Exception, *, previous_records: int = 0,
+                              test_source_path: str | None = None,
+                              execution_roles: Mapping[str, str] | None = None,
+                              apb_diagnostics: APBCompletionDiagnostics | None = None) -> None:
+        """Preserve test failure evidence without deciding whether TB or RTL is wrong."""
+        if isinstance(error, CoverageRuntimeError) and len(self.failure_records) > previous_records:
+            return  # The code-owned check already recorded its richer evidence.
+        frames = []
+        current = error.__traceback__
+        while current is not None:
+            frames.append(current)
+            current = current.tb_next
+        origin = frames[-1] if frames else None
+        owned = [frame for frame in frames if frame.tb_frame.f_code.co_filename == test_source_path]
+        frame = owned[-1] if owned else origin
+        filename = frame.tb_frame.f_code.co_filename if frame else None
+        line = frame.tb_lineno if frame else None
+        feature = None
+        if filename and line:
+            for number in range(line - 1, max(0, line - 4), -1):
+                comment = linecache.getline(filename, number).strip()
+                match = re.fullmatch(r"# (?:PROTOCOL|LLM-GENERATED OPERATION) ASSERTION \[([^\]]+)\]", comment)
+                if match:
+                    feature = match.group(1)
+                    break
+                if comment and not comment.startswith("#"):
+                    break
+        detail = f"{type(error).__name__}: {error}"
+        check = feature or "runtime.test_exception"
+        from .failure_reporting import exception_role, reusable_stimulus_frame, source_assertion_feature
+        owned_frames = [{"function": f.tb_frame.f_code.co_name,
+                         "file": f.tb_frame.f_code.co_filename, "line": f.tb_lineno}
+                        for f in (owned if test_source_path else frames)]
+        role = exception_role(owned_frames, execution_roles or {}, feature)
+        direct_feature=(source_assertion_feature(filename,line)
+                        if type(error) is AssertionError and frame is origin and owned else None)
+        if direct_feature and role == "stimulus":
+            # A mixed traffic coroutine may also contain an explicit expected/
+            # observed assertion. Its directly failed statement is stronger
+            # provenance than the enclosing function's coarse stimulus role.
+            feature=direct_feature
+            check=feature
+            role="configuration" if feature=="verifier.configuration_precondition" else "assertion"
+        if role == "unknown" and reusable_stimulus_frame([
+            {"file": f.tb_frame.f_code.co_filename} for f in frames
+        ]):
+            role = "stimulus"
+        kind = ("CHECKER_VIOLATION" if role == "assertion" and isinstance(error, AssertionError)
+                else "STIMULUS_BLOCKED" if role == "stimulus" else "EXECUTION_ERROR")
+        target = self.assertion_failures if kind == "CHECKER_VIOLATION" else self.execution_failures
+        target.append(f"{check}: {detail}")
+        timing = (apb_diagnostics.failure_evidence(frame, detail)
+                  if apb_diagnostics and frame is origin and direct_feature else None)
+        protocol_edges = apb_diagnostics.acceptance_evidence() if (
+            apb_diagnostics and isinstance(error, AssertionError)
+        ) else []
+        self.failure_records.append({
+            "test": self._current_test, "check": check, "detail": detail,
+            "origin": "test_execution", "exception_type": type(error).__name__,
+            "failure_role": role, "failure_kind": kind, "owned_frames": owned_frames,
+            "direct_annotated_assertion": bool(direct_feature),
+            "file": filename, "line": line,
+            "function": frame.tb_frame.f_code.co_name if frame else None,
+            "exception_origin": {"file": origin.tb_frame.f_code.co_filename,
+                                 "line": origin.tb_lineno,
+                                 "function": origin.tb_frame.f_code.co_name} if origin else None,
+            "related_signal_names": [],
+            "current_snapshot": _evidence_snapshot(self._last_snapshot) if self._last_snapshot else {},
+            "recent_snapshots": list(self._recent_snapshots),
+            **({"timing_diagnostic": timing} if timing else {}),
+            **({"protocol_edge_evidence": protocol_edges} if protocol_edges else {}),
+        })
 
     def report(self) -> dict[str, Any]:
         obligations: list[dict[str, Any]] = []
@@ -1239,12 +1387,11 @@ class InterfaceCoverageTracker:
         )
         five_verdicts = {
             "mathematical_correctness": (
-                "PASS"
-                if self.stimulus_records and not self.assertion_failures
-                else "FAIL"
+                "FAIL" if self.assertion_failures else
+                "NOT_EVALUATED" if self.execution_failures or not self.stimulus_records else "PASS"
             ),
             "protocol_correctness": (
-                "PASS" if not self.assertion_failures else "FAIL"
+                "FAIL" if self.assertion_failures else "NOT_EVALUATED" if self.execution_failures else "PASS"
             ),
             "transaction_completeness": (
                 "PASS" if not pending_operation_channels else "INCOMPLETE"
@@ -1256,9 +1403,12 @@ class InterfaceCoverageTracker:
             "schema_version": 2,
             "coverage_engine": "cocotb-coverage",
             "coverage_namespace": self.coverage_namespace,
+            "solver_reachability": list(self.solver_reachability),
             "coverage_model": self.coverage_model.manifest(),
             "operation_sampling": self.operation_monitor.report(),
-            "status": "PASS" if not missing and not self.assertion_failures else "FAIL",
+            "component_execution": [*self._component_test_reports,
+                {'test': self._current_test, **self.component_registry.report()}],
+            "status": "PASS" if not missing and not self.assertion_failures and not self.execution_failures else "FAIL",
             "verdicts": five_verdicts,
             "taxonomy_version": manifest.get("taxonomy_version"),
             "verification_manifest_hash": self.plan.get(
@@ -1294,6 +1444,7 @@ class InterfaceCoverageTracker:
             "covered_bins": sorted(covered),
             "bin_hits": dict(sorted(bin_hits.items())),
             "assertion_failures": list(self.assertion_failures),
+            "execution_failures": list(self.execution_failures),
             "failure_records": list(self.failure_records),
             "last_observed_snapshot": (
                 _evidence_snapshot(self._last_snapshot)
@@ -1411,6 +1562,7 @@ def sample_contract_snapshot(
     *,
     protocol_obligation_ids: Sequence[str] | None = None,
     sample_shared_domains: bool = True,
+    clock_name: str | None = None,
 ) -> None:
     """Apply visible TB assertions and functional coverage to one observation."""
 
@@ -1423,6 +1575,7 @@ def sample_contract_snapshot(
         protocol_assertions,
         protocol_obligation_ids=protocol_obligation_ids,
         sample_shared_domains=sample_shared_domains,
+        clock_name=clock_name,
     )
 
 
@@ -1484,6 +1637,45 @@ def record_stimulus(
     )
 
 
+def record_operation_solver_result(operation: str, point: str, bin_name: str, result: Any) -> dict[str, Any]:
+    """Link a concrete solver result to an exact coverage target, never a DUT hit.
+
+    Use OperationSolverDAG.generate(), whose ``witness`` includes legal concrete
+    replay. A bare SAT assignment is retained as provisional mathematical evidence.
+    Subset UNSAT/unknown/search exhaustion never becomes an unreachability proof.
+    """
+    from multigent.verifier_tool.operation.stimulus.solver_dag import SolverTargetResult
+    from multigent.verifier_tool.operation.coverage.plan import canonical_operation_obligation_id
+    if not isinstance(result, SolverTargetResult):
+        raise CoverageRuntimeError('record_operation_solver_result requires a SolverTargetResult, not a claimed reachable Boolean')
+    tracker = get_coverage_tracker()
+    identity = canonical_operation_obligation_id(operation, point)
+    obligation = next((p for p in tracker.plan.get('obligations', []) if p['id'] == identity), None)
+    if obligation is None or bin_name not in {b['name'] for b in obligation.get('bins', [])}:
+        raise CoverageRuntimeError(f'Unknown solver coverage target {identity}.{bin_name}')
+    if result.status == 'witness':
+        reachability = 'REACHABLE_WITNESS'
+    elif result.status == 'unsat' and result.model_scope in {'exact', 'overapproximation'}:
+        reachability = 'PROVEN_UNREACHABLE_IN_MODEL'
+    else:
+        reachability = 'UNRESOLVED'
+    evidence = {'operation': str(operation), 'point': identity, 'bin': str(bin_name),
+        'bin_id': f'{identity}.{bin_name}', 'target': result.target,
+        'solver_status': result.status, 'model_scope': result.model_scope,
+        'reachability': reachability, 'reason': result.reason,
+        'inputs': dict(result.inputs), 'attempts': result.attempts,
+        'concrete_replay_passed': result.status == 'witness', 'awards_dut_coverage': False}
+    # Detached JSON payload; the caller cannot subsequently mutate saved evidence.
+    saved = json.loads(json.dumps(evidence))
+    tracker.solver_reachability.append(saved)
+    return json.loads(json.dumps(saved))
+
+
+def get_component_registry() -> LocalComponentRegistry:
+    """The active test's components, installed by contract_coverage before work."""
+    return get_coverage_tracker().component_registry
+
+
 def contract_coverage():
     """Run the code-owned monitor visibly embedded in the generated TB."""
 
@@ -1491,12 +1683,15 @@ def contract_coverage():
         @functools.wraps(test_function)
         async def monitored(dut, *args, **kwargs):
             import cocotb
+            from asyncio import CancelledError
 
             tracker = get_coverage_tracker()
             tracker.begin_test(test_function.__name__)
             try:
+                tracker.bind_components(test_function.__globals__)
                 tracker.operation_monitor.bind_observers(test_function.__globals__)
-            except OperationSamplingError as exc:
+                tracker.protocol_adapter.bind_io_decoders(test_function.__globals__)
+            except (OperationSamplingError, ProtocolAdapterError, ComponentExtensionError) as exc:
                 raise CoverageRuntimeError(str(exc)) from exc
             monitor_function = test_function.__globals__.get(
                 "_contract_generated_monitor"
@@ -1517,6 +1712,9 @@ def contract_coverage():
                 )
             protocol_state.clear()
             monitor_task = cocotb.start_soon(monitor_function(dut))
+            apb_diagnostics = APBCompletionDiagnostics(tracker.plan.get("interface_contract", {}))
+            diagnostic_tasks = apb_diagnostics.start(dut)
+            previous_records = len(tracker.failure_records)
             try:
                 result = await test_function(dut, *args, **kwargs)
                 if monitor_task.done():
@@ -1540,8 +1738,34 @@ def contract_coverage():
                     raise CoverageRuntimeError(str(exc)) from exc
                 tracker.end_test()
                 return result
+            except CancelledError as exc:
+                # A cancelled cleanup Task can replace an assertion exception
+                # raised by the test body. Cocotb may otherwise report the test
+                # as successful cancellation. Preserve the actual failure, and
+                # fail closed even when no original failure can be recovered.
+                cause = exc.__context__ or exc.__cause__
+                visited = {id(exc)}
+                while isinstance(cause, CancelledError) and id(cause) not in visited:
+                    visited.add(id(cause))
+                    cause = cause.__context__ or cause.__cause__
+                failure = cause if isinstance(cause, Exception) else CoverageRuntimeError(
+                    'Uncaught test cancellation is not a completed checked test; handle cancellation narrowly around cleanup awaits without suppressing body failures'
+                )
+                tracker.record_test_exception(failure, previous_records=previous_records,
+                                              test_source_path=test_function.__code__.co_filename,
+                                              execution_roles=test_function.__globals__.get("CONTRACT_EXECUTION_ROLES", {}),
+                                              apb_diagnostics=apb_diagnostics)
+                raise failure.with_traceback(failure.__traceback__) from None
+            except Exception as exc:
+                tracker.record_test_exception(exc, previous_records=previous_records,
+                                              test_source_path=test_function.__code__.co_filename,
+                                              execution_roles=test_function.__globals__.get("CONTRACT_EXECUTION_ROLES", {}),
+                                              apb_diagnostics=apb_diagnostics)
+                raise
             finally:
                 monitor_task.cancel()
+                for task in diagnostic_tasks:
+                    task.cancel()
                 protocol_state.clear()
                 tracker.write_report()
 

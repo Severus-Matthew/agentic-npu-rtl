@@ -1,0 +1,16 @@
+api: z3.ArithRef
+exception_type: TypeError
+source_match: runtime_diagnostic
+detail_pattern: >-
+  unsupported operand type\(s\) for (?:>>|<<): 'ArithRef' and 'int'
+source_designs: [banked_20x20_bf16_gemm, gemm_layer]
+symptom: A Python shift was applied to a symbolic Z3 arithmetic expression.
+applies_when: The exception identifies an ArithRef and an integer on a shift operator.
+confirm: Inspect the source expression and decide whether the contract needs integer arithmetic or fixed-width bit operations.
+repair: >-
+  Use a BitVec with the declared width for bit operations and select the correct
+  signed or logical shift. For integer-domain bit extraction, use an arithmetic
+  equivalent justified by the legal range. For example, x >= 0x8000 selects the
+  top bit only when x is an unsigned 16-bit raw value. Check boundary values and
+  confirm equivalence over the legal range.
+limit: A threshold for one unsigned bit does not implement arbitrary shifts or signed arithmetic.

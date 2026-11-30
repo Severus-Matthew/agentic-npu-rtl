@@ -1,0 +1,11 @@
+address_alignment:
+  scope: signal
+  match:
+    semantic_class: address
+  description: Partition legal address values around alignment and range boundaries.
+  coverage:
+    bins:
+      - {name: minimum, intent: Minimum legal address from the contract.}
+      - {name: aligned_interior, intent: Representative aligned non-boundary address.}
+      - {name: maximum, intent: Maximum legal address from the contract.}
+      - {name: boundary_neighbor, intent: Values immediately around a declared region boundary.}

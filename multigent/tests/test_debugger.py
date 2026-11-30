@@ -82,10 +82,33 @@ def debugger_context() -> dict:
     }
 
 
+def test_debugger_reads_pinned_verilog_source(tmp_path, monkeypatch):
+    monkeypatch.setattr(debugger_module, "WORKSPACE_ROOT", tmp_path)
+    architecture = tmp_path / "architecture"
+    architecture.mkdir()
+    frozen = debugger_context()["frozen_architecture"]
+    for key, artifact in frozen.items():
+        suffix = ".json" if key == "module_manifest" else ".yaml"
+        (architecture / (key + suffix)).write_text(json.dumps(artifact))
+    rtl = tmp_path / "rtl"
+    rtl.mkdir()
+    source = "module filter_top; endmodule\n"
+    (rtl / "filter_top.v").write_text(source)
+    (rtl / "notes.txt").write_text("Not an RTL source")
+
+    context = DebuggerAgent.build_context_from_state({
+        "verification_status": "SIMULATION_FAILURE",
+        "failure_class": "UNKNOWN",
+        "verification_evidence": {},
+    })
+    assert context["current_rtl"] == {"filter_top.v": source}
+
+
 def valid_repair_result() -> dict:
     return {
         "status": "REPAIR_PLAN_READY",
         "summary": "Localize the elaboration defect to filter_core.",
+        "verifier_findings": [],
         "diagnosis": {
             "failure_class": "ELABORATION_ERROR",
             "root_cause": "filter_core uses a runtime value as a static port dimension.",
@@ -188,14 +211,35 @@ def test_timeout_can_be_localized_to_testbench_without_overriding_tool_status():
     context=debugger_context()
     context['failure_class']='SIMULATION_TIMEOUT'
     context['verification_status']='SIMULATION_TIMEOUT'
+    context['verification_evidence']['cocotb'] = {'stderr': 'Timed out waiting for successful retirement'}
+    context['frozen_tests']['test_filter.py'] += 'async def drive():\n    await wait_for_success()\n'
     result=valid_repair_result()
-    result.update(status='VERIFICATION_REPAIR_REQUIRED',repair_plan=None)
+    result.update(status='VERIFICATION_REPAIR_REQUIRED',repair_plan=None, verifier_findings=[{
+        'kind': 'DRIVER', 'path': 'tests/test_filter.py', 'line': 3,
+        'source_line': 'await wait_for_success()', 'check_id': None, 'bin_id': None,
+        'evidence_ref': 'log:stderr', 'log_excerpt': 'Timed out waiting for successful retirement',
+        'diagnosis': 'The contract terminates this illegal request with an error response.',
+        'recommended_change': 'Await the error completion in the illegal-request driver.',
+    }])
     result['diagnosis'].update(failure_class='TESTBENCH_ERROR',affected_modules=[],
         root_cause='Test driver waits indefinitely for an illegal transfer instead of observing the contract error response.',
         root_cause_domain='TESTBENCH_INFRASTRUCTURE',
         cause_ranking=cause_ranking('TESTBENCH_INFRASTRUCTURE', eliminated_before=True))
     DebuggerAgent._validate_result(result=result,context=context)
     assert context['verification_status']=='SIMULATION_TIMEOUT'
+    invalid = result['verifier_findings'][0]
+    invalid['kind'] = 'CHECKER'
+    DebuggerAgent._validate_result(result=result, context=context)
+    invalid['source_line'] = 'await wait_for_timeout()'
+    with pytest.raises(AgentRuntimeError, match='source line does not match'):
+        DebuggerAgent._validate_result(result=result, context=context)
+    invalid['source_line'] = 'await wait_for_success()'
+    invalid['log_excerpt'] = 'An invented simulator diagnostic'
+    with pytest.raises(AgentRuntimeError, match='exact excerpt'):
+        DebuggerAgent._validate_result(result=result, context=context)
+    result['verifier_findings'] = []
+    with pytest.raises(AgentRuntimeError, match='grounded finding'):
+        DebuggerAgent._validate_result(result=result, context=context)
 
 
 def test_lower_priority_tb_diagnosis_requires_eliminating_rtl_and_golden() -> None:
@@ -212,6 +256,61 @@ def test_lower_priority_tb_diagnosis_requires_eliminating_rtl_and_golden() -> No
     )
     with pytest.raises(AgentRuntimeError, match="higher-priority domains"):
         DebuggerAgent._validate_result(result=result, context=context)
+
+
+def test_verifier_findings_keep_distinct_source_and_coverage_targets():
+    from multigent.verifier_tool.orchestration.instrumentation import BEGIN_MARKER, END_MARKER
+    from multigent.verifier_tool.tb_validation.debugger_feedback import findings_from_debugger
+
+    bin_id = 'operation.mac.sign.negative'
+    simulation = {
+        'failure_evidence': [{'detail': 'Incorrect result sign', 'check': 'mac.signed_result'}],
+        'functional_coverage': {'missing_bins': [bin_id], 'bin_hits': {bin_id: 0}},
+    }
+    sources = {'reference/ref.py': 'expected = unsigned(value)',
+               'tests/check.py': f'sample_on_request()\n{BEGIN_MARKER}\nowned_hook()\n{END_MARKER}'}
+    operation_coverage = [{'operation_name': 'mac', 'coverpoints': [
+        {'id': 'sign', 'bins': [{'name': 'negative', 'predicate': {'op': 'gt', 'value': 0}}]},
+    ]}]
+    golden = dict(kind='GOLDEN_MODEL', path='reference/ref.py', line=1,
+                  source_line='expected = unsigned(value)', check_id='mac.signed_result', bin_id=None,
+                  evidence_ref='failure:1', log_excerpt=None,
+                  diagnosis='The operation contract interprets this result as signed.',
+                  recommended_change='Sign-extend the result before returning it to the checker.')
+    predicate = dict(golden, kind='COVERAGE_PREDICATE', path=None, line=None, source_line=None,
+                     check_id=None, bin_id=bin_id, evidence_ref=f'bin:{bin_id}',
+                     diagnosis='The frozen signed result is negative when its value is below zero.',
+                     recommended_change='Compare the signed result below zero in this bin predicate.')
+    sampling = dict(predicate, kind='COVERAGE_SAMPLING', path='tests/check.py', line=1,
+                    source_line='sample_on_request()',
+                    diagnosis='The checked result associates with output retirement.',
+                    recommended_change='Sample the qualified result on output retirement.')
+
+    def build(items):
+        return findings_from_debugger(items, simulation=simulation, sources=sources,
+                                      operation_coverage=operation_coverage)
+
+    result = build([golden, predicate, sampling])
+    assert [item['target_kind'] for item in result] == ['GOLDEN_MODEL', 'COVERAGE_PREDICATE', 'COVERAGE_SAMPLING']
+    assert result[0]['evidence'] == 'Incorrect result sign'
+    assert result[1]['target'] == {'operation_name': 'mac', 'coverpoint_id': 'sign',
+                                   'bin_name': 'negative', 'field': 'predicate'}
+    assert result[2]['target']['path'] == 'tests/check.py'
+    assert build([dict(sampling, line=99)])[0]['target']['line'] == 1
+    runtime_stimulus = dict(sampling, kind='STIMULUS', bin_id=None, evidence_ref='failure:1')
+    assert build([runtime_stimulus])[0]['category'] == 'INVALID_STIMULUS_MAPPING'
+    with pytest.raises(ValueError, match='pipeline-generated'):
+        build([dict(sampling, line=3, source_line='owned_hook()')])
+    with pytest.raises(ValueError, match='pipeline-generated'):
+        build([dict(sampling, line=99, source_line='owned_hook()')])
+    sources['tests/check.py'] += '\nsample_on_request()'
+    with pytest.raises(ValueError, match='source line does not match'):
+        build([dict(sampling, line=99)])
+    with pytest.raises(ValueError, match='absent from the measured report'):
+        build([dict(predicate, bin_id='operation.mac.sign.unknown')])
+    simulation['functional_coverage']['bin_hits'][bin_id] = 1
+    with pytest.raises(ValueError, match='measured unhit bin'):
+        build([dict(sampling, kind='STIMULUS')])
 
 
 def test_debugger_loads_exact_failed_assertion_snapshot_and_recent_stimulus(
@@ -265,3 +364,19 @@ def test_debugger_loads_exact_failed_assertion_snapshot_and_recent_stimulus(
     ] == ["valid", "ready", "data"]
     recent = artifacts["stimulus_ledger"]["most_recent_checked_stimuli"]
     assert [item["id"] for item in recent] == [f"case:{index}" for index in range(2, 10)]
+
+
+def test_debugger_keeps_measured_bins_when_the_report_file_is_unavailable():
+    coverage = {
+        "status": "FAIL",
+        "hit_bins": 1,
+        "required_bins": 2,
+        "missing_bins": ["unhit"],
+        "covered_bins": ["hit"],
+        "bin_hits": {"unhit": 0, "hit": 4},
+    }
+    evidence = {"cocotb": {"status": "PASS", "functional_coverage": coverage}}
+    report = DebuggerAgent._verification_artifact_evidence(evidence)["coverage_report"]
+    assert report["missing_bins"] == ["unhit"]
+    assert report["bin_hits"] == {"unhit": 0, "hit": 4}
+    assert (report["hit_bins"], report["required_bins"]) == (1, 2)

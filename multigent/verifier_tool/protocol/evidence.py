@@ -155,6 +155,8 @@ class ProtocolEventTraceRecorder:
             "cycle_trace": list(self.cycle_trace),
             "transaction_trace": list(self.transaction_trace),
             "stimulus_result": stimulus_result,
+            "observation_clock": self.profile.get("clock", {}).get("signal"),
+            "sampling": "pre_accepting_rising_edge",
         }
 
 
@@ -190,64 +192,71 @@ async def capture_protocol_event_trace(
 
 async def capture_protocol_event_traces(
     dut: Any,
-    bindings: Mapping[
-        str, tuple[Mapping[str, Any], Mapping[str, Any]]
-    ],
+    bindings: Mapping[str, tuple[Mapping[str, Any], Mapping[str, Any]]],
     stimulus: Awaitable[Any],
     *,
     signal_names: Sequence[str] = (),
     tail_cycles: int = 1,
     settle_timer_ps: int = 2,
 ) -> dict[str, dict[str, Any]]:
-    """Capture several contract bindings concurrently around one stimulus.
+    """Prime each declared clock observer before one unstarted stimulus.
 
-    This is the multi-clock counterpart of :func:`capture_protocol_event_trace`.
-    Every recorder starts before the single shared stimulus, samples on its own
-    contract-declared clock, and receives the same stimulus result.  It prevents
-    a CDC or bridge checker from replaying traffic once per domain and then
-    incorrectly correlating observations from different transactions.
+    Samples stay in their original pre-accepting-edge phase. Successful return
+    leaves ReadOnly, including through the singular adapter. Failures propagate,
+    unfinished observers/workers are cancelled, and unstarted coroutines close.
     """
+    import inspect
 
-    if not isinstance(bindings, Mapping) or not bindings:
-        raise ProtocolEvidenceError("protocol evidence bindings must be nonempty")
-    if any(not isinstance(name, str) or not name for name in bindings):
-        raise ProtocolEvidenceError("protocol evidence binding names must be nonempty strings")
-    if tail_cycles < 0:
-        raise ProtocolEvidenceError("tail_cycles must be nonnegative")
-    if settle_timer_ps < 1:
-        raise ProtocolEvidenceError("settle_timer_ps must be positive")
-
-    prepared: dict[str, tuple[Any, ProtocolEventTraceRecorder]] = {}
-    for name, binding in bindings.items():
-        if not isinstance(binding, tuple) or len(binding) != 2:
-            raise ProtocolEvidenceError(
-                f"protocol evidence binding {name!r} must be a (profile, transaction) tuple"
-            )
-        profile, transaction = binding
-        clock = profile.get("clock", {})
-        if not isinstance(clock, Mapping) or str(clock.get("edge", "")) != "rising":
-            raise ProtocolEvidenceError(
-                f"protocol evidence binding {name!r} requires a rising-edge clock"
-            )
-        prepared[name] = (
-            _handle(dut, str(clock.get("signal", ""))),
-            ProtocolEventTraceRecorder(profile, transaction, signal_names),
-        )
+    try:
+        if not isinstance(bindings, Mapping) or not bindings:
+            raise ProtocolEvidenceError("protocol evidence bindings must be nonempty")
+        if any(not isinstance(name, str) or not name for name in bindings):
+            raise ProtocolEvidenceError("protocol evidence binding names must be nonempty strings")
+        if type(tail_cycles) is not int or tail_cycles < 0:
+            raise ProtocolEvidenceError("tail_cycles must be a nonnegative integer")
+        if type(settle_timer_ps) is not int or settle_timer_ps < 1:
+            raise ProtocolEvidenceError("settle_timer_ps must be a positive integer")
+        if (not isinstance(signal_names, Sequence) or isinstance(signal_names, (str, bytes))
+                or any(not isinstance(name, str) or not name.isidentifier() for name in signal_names)
+                or len(signal_names) != len(set(signal_names))):
+            raise ProtocolEvidenceError("signal_names must be unique public top-level identifiers")
+        prepared = {}
+        for name, binding in bindings.items():
+            if not isinstance(binding, tuple) or len(binding) != 2:
+                raise ProtocolEvidenceError(f"protocol evidence binding {name!r} must be a (profile, transaction) tuple")
+            profile, transaction = binding
+            if not isinstance(profile, Mapping) or not isinstance(transaction, Mapping):
+                raise ProtocolEvidenceError("profile and transaction must be mappings")
+            clock = profile.get("clock", {})
+            if not isinstance(clock, Mapping) or clock.get("edge") != "rising":
+                raise ProtocolEvidenceError(f"protocol evidence binding {name!r} requires a rising-edge clock")
+            clock_name = clock.get("signal")
+            if not isinstance(clock_name, str) or not clock_name.isidentifier():
+                raise ProtocolEvidenceError("clock must name a public top-level signal")
+            recorder = ProtocolEventTraceRecorder(profile, transaction, signal_names)
+            handles = {signal: _handle(dut, signal) for signal in recorder.signal_names}
+            prepared[name] = (_handle(dut, clock_name), recorder, handles)
+        if not inspect.iscoroutine(stimulus) or inspect.getcoroutinestate(stimulus) != inspect.CORO_CREATED:
+            raise ProtocolEvidenceError("pass an unstarted stimulus coroutine, not an already scheduled Task")
+    except BaseException:
+        if inspect.iscoroutine(stimulus):
+            stimulus.close()
+        raise
 
     import cocotb
-    from cocotb.triggers import Event, FallingEdge, ReadOnly, Timer
+    from cocotb.triggers import Event, FallingEdge, First, ReadOnly, Timer
 
     done = Event()
+    primed = {name: Event() for name in prepared}
 
-    async def observe(clock_signal: Any, recorder: ProtocolEventTraceRecorder) -> None:
-        remaining_tail: int | None = None
+    async def observe(name, clock_signal, recorder, handles):
+        remaining_tail = None
         while True:
             await FallingEdge(clock_signal)
             await Timer(settle_timer_ps, unit="ps")
             await ReadOnly()
-            recorder.sample(
-                {name: int(_handle(dut, name).value) for name in recorder.signal_names}
-            )
+            recorder.sample({signal: int(handle.value) for signal, handle in handles.items()})
+            primed[name].set()
             if done.is_set():
                 if remaining_tail is None:
                     remaining_tail = max(1, tail_cycles)
@@ -255,25 +264,33 @@ async def capture_protocol_event_traces(
                 if remaining_tail == 0:
                     return
 
-    observers = [
-        cocotb.start_soon(observe(clock_signal, recorder))
-        for clock_signal, recorder in prepared.values()
-    ]
-    try:
-        stimulus_result = await stimulus
+    async def execute():
+        for event in primed.values():
+            await event.wait()
+        await Timer(1, unit="ps")  # Leave the last observer's ReadOnly phase.
+        result = await stimulus
         done.set()
+        return result
+
+    observers = [cocotb.start_soon(observe(name, *values)) for name, values in prepared.items()]
+    worker = cocotb.start_soon(execute())
+    try:
+        await First(worker, *observers)
+        for observer in observers:
+            if observer.done():
+                observer.result()
+        stimulus_result = await worker
         for observer in observers:
             await observer
-    except BaseException:
-        done.set()
-        for observer in observers:
-            if hasattr(observer, "kill"):
-                observer.kill()
-        raise
-    return {
-        name: recorder.evidence(stimulus_result=stimulus_result)
-        for name, (_, recorder) in prepared.items()
-    }
+        await Timer(1, unit="ps")  # Writable-return guarantee.
+        return {name: recorder.evidence(stimulus_result=stimulus_result)
+                for name, (_, recorder, _) in prepared.items()}
+    finally:
+        for task in [worker, *observers]:
+            if not task.done():
+                task.cancel()
+        if inspect.getcoroutinestate(stimulus) == inspect.CORO_CREATED:
+            stimulus.close()
 
 
 __all__ = [

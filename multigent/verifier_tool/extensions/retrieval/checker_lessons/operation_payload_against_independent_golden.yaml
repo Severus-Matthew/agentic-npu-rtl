@@ -1,0 +1,8 @@
+id: check.operation_payload_against_independent_golden
+domains: [operation]
+query: 'golden|oracle|matrix|matmul|gemm|signedness|accum|numeric|lane.{0,15}mismatch'
+source_designs: [gemm_golden, int8_gemm, int8_gemm_hls_golden, mase_rmsnorm, mase_rmsnorm_flat, mase_softermax_flat, mase_softermax_o09r1, rms_norm_2d, softermax]
+applies_when: Accepted operands and corresponding qualified outputs are visible.
+check: Decode actual input and output separately. Compute expected results from accepted operands. Compare the full contract-visible result, not an address, count, write mask, or boolean standing in for that result.
+stimulus: Use discriminating vectors for sign, non-commuting choices, coordinate mapping and upper lanes. A trace with unchanged legal control and modified numerical output must fail.
+limit: Bind ordering, numerical widths, timing and tolerated error to the contract. Compare only qualified output lanes.

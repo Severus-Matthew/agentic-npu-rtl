@@ -1,0 +1,10 @@
+api: multigent.verifier_tool.contract_coverage
+source_match: runtime_diagnostic
+exception_type: CoverageRuntimeError
+detail_pattern: 'I/O decoder \([^\r\n]+\) must target a declared llm_extension serialization, never override a code-owned layout'
+source_designs: [eltwise_layer, banked_bf16_elementwise]
+symptom: A custom operation decoder targets an absent or tool-owned serialization.
+applies_when: The instrumented runtime rejects an entry in OPERATION_IO_DECODERS for the named operation and data object.
+confirm: Look up the exact operation and data object in the frozen metadata and check its serialization kind.
+repair: Use the built-in decoder when the layout is code-owned. Correct an invalid operation or object binding only when the frozen contract declares the intended extension layout. Bind a synchronous decoder for the delegated serialization using actual accepted events.
+limit: A decoder changes data representation. Missing transport or observation requires the applicable observation adapter and remains a separate issue.

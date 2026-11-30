@@ -87,10 +87,6 @@ Every run must record:
 - `optimization/*`
 - judge reports under `reports/*`
 
-### Experiment Evaluator may write
-- `experiments/*`
-- aggregate benchmark reports
-
 ### No specialized agent may directly modify
 - another agent's owned artifacts
 - original `specs/*`

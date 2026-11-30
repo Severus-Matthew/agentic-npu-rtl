@@ -22,11 +22,11 @@ LIFECYCLE_POLICY_POOL_PATH = Path(__file__).with_name("lifecycle_policies.yaml")
 # behavior supported merely by adding an enum. Extend this alongside its checker,
 # sampler, driver, and trace tests when implementing another policy.
 _IMPLEMENTED_CHOICES = {
-    "job_acceptance": {"valid_ready_handshake", "control_plane_sequence"},
+    "job_acceptance": {"valid_ready_handshake", "control_plane_sequence", "stream_transfers"},
     "job_overlap": {"single_inflight"},
     "busy_behavior": {"tracks_active_job"},
-    "completion_style": {"pulse", "control_plane_sequence"},
-    "completion_timing": {"next_cycle_after_retirement", "observed_via_poll"},
+    "completion_style": {"pulse", "control_plane_sequence", "output_transfers"},
+    "completion_timing": {"next_cycle_after_retirement", "observed_via_poll", "on_final_output_transfer"},
     "illegal_command_behavior": {"error_without_start"},
     "error_style": {"pulse", "sticky_until_reset"},
     "error_timing": {"next_cycle_after_error_event"},
@@ -413,10 +413,16 @@ def resolve_lifecycle_policy(
                 "job_accept_channels[].acceptance=valid_and_ready_on_receiving_active_edge",
                 reason_code="lifecycle_metadata_contradiction",
             )
+    streaming = policy["job_acceptance"] == "stream_transfers"
+    if streaming and (commands or any(status.values())):
+        raise LifecyclePolicyError(
+            "stream_transfers requires data channels without command or status endpoints",
+            reason_code="lifecycle_metadata_contradiction",
+        )
     # These existing canonical metadata fields describe the same fixed runtime
     # contract. Never accept a contradictory declaration just because enums pass.
     fixed = {
-        "configuration_snapshot": "accepted_command_event",
+        "configuration_snapshot": "none" if streaming else "accepted_command_event",
         "result_retirement": "all_declared_output_elements_accepted",
         "reset_disposition": "new_epoch_pending_work_requires_explicit_abort",
     }
@@ -478,13 +484,15 @@ def resolve_lifecycle_policy(
                 "control_plane_sequence",
                 "observed_via_poll",
             ),
+            ("stream_transfers", "output_transfers", "on_final_output_transfer"),
         }
         if transport_tuple not in supported_transport_tuples:
             raise LifecyclePolicyError(
                 "lifecycle policy contradicts its completion transport: "
                 "job_acceptance/completion_style/completion_timing must be "
-                "valid_ready_handshake/pulse/next_cycle_after_retirement or "
-                "control_plane_sequence/control_plane_sequence/observed_via_poll",
+                "valid_ready_handshake/pulse/next_cycle_after_retirement, "
+                "control_plane_sequence/control_plane_sequence/observed_via_poll, or "
+                "stream_transfers/output_transfers/on_final_output_transfer",
                 reason_code="lifecycle_metadata_contradiction",
             )
     return result

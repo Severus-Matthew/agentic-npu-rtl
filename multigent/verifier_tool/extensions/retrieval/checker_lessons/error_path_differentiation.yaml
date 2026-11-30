@@ -1,0 +1,8 @@
+id: check.error_path_differentiation
+domains: [protocol, lifecycle]
+query: '\berror\b|fault|integrity|alert|response code|exception'
+source_designs: [apb_cross_clock, apbxclk, gemm_golden, hmac, hmac_flat_wrapper, int8_gemm, int8_gemm_hls_golden, obi_to_apb, obi_to_apb_bridge, obi_to_apb_flat_wrapper, opentitan_hmac_context_switch, wbxclk, wishbone_cross_clock]
+applies_when: A declared error cause must map to a public indication or response.
+check: Compare actual response class, associated request and exposed error reason to an independently predicted result for that cause. Check sticky indications with the specified clear or reset rule.
+stimulus: Drive a normal transaction and isolate each legal error cause from other causes and from completion delay.
+limit: An error timeout or unrelated cleanup failure is not evidence of correct error classification.

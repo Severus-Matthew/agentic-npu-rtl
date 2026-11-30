@@ -1,0 +1,8 @@
+id: check.native_reduction_pipeline
+domains: [operation]
+query: 'reduction.{0,26}(pipeline|drain|latency|recurren|replicat)|native.{0,18}reduction|tree.{0,20}accumul|accumul.{0,20}drain'
+source_designs: [reduction_layer, replicated_u16_reduction]
+applies_when: Reduction results depend on contract-visible pipeline timing, finite-width recurrence, replication, or mode-specific conversion.
+check: Replay accepted operands through the declared stages with their widths, mode, reset and advancement rules. Compare the result at the specified public retirement observation. Check required samples and drain progress separately from the arithmetic.
+stimulus: Use one and multiple accepted inputs with an asymmetric position, reset and a mode change in a new job. Add width-wrap and rounding cases when legal and include a trace where sampling an earlier accumulator would disagree with the retired result.
+limit: An ideal aggregate can be sufficient when the contract specifies only that aggregate. A stage or timing relationship needs a declared public consequence.

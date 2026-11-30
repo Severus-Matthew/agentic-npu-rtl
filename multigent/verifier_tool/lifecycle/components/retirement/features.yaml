@@ -1,0 +1,12 @@
+operation_features:
+  no_output_without_active_job:
+    scope: operation
+    assertion: {checker: no_output_without_active_job}
+    coverage: {obligations: [job_lifecycle, post_reset_purity]}
+    stimulus: {strategy: legal_job_output}
+
+  completion_matches_final_output:
+    scope: operation
+    assertion: {checker: completion_matches_final_output}
+    coverage: {obligations: [job_lifecycle]}
+    stimulus: {strategy: legal_job_retirement}

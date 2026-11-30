@@ -1,5 +1,10 @@
 # Verification Tag Pool
 
+Use tags to name contract concepts that plans and component matching consume.
+Select an existing built-in tag when its meaning fits. Declare new
+contract-local vocabulary through the extension schema and validate it before
+passing the contract to a matcher.
+
 `verification_tags.yaml` is the single closed vocabulary for capability tags
 shared by Protocol, Lifecycle, and Operation verification. A tag is a stable
 machine-readable concept such as `handshake`, `reset`, `lifecycle`, or

@@ -1,5 +1,10 @@
 # Assertion / Protocol
 
+Start with the interface plan. `build_protocol_assertion_plan` binds the
+physical fields used by `check_protocol_assertions` on each sampled cycle
+and `finalize_protocol_assertions` at the end. Profile-specific rules live
+with the [protocol components](../components/).
+
 Code-owned per-channel and standardized-bus assertion checkers: ready/valid
 stall stability, VALID-low-during-reset, and the complete AXI4 / AXI4-Lite /
 AXI4-Stream rule sets. Unlike `operation/assertion/`, this subfolder has no
@@ -24,7 +29,7 @@ VALID/READY pair. Its required `settle_cycles` binding controls when that
 channel becomes eligible for checking during an asserted reset; standard groups
 fall back to the reset signal's existing settle-cycle binding.
 
-## `axi.py` — pure AXI transfer geometry
+## [Pure AXI transfer geometry](../_shared/axi_addressing.py)
 
 Shared, side-effect-free burst arithmetic. No cocotb, no snapshot, no
 Mapping-of-signals — just address/length/size/burst integers in, byte windows
@@ -47,18 +52,9 @@ out.
   raises if the window would need to wrap across the bus width or if
   `bus_bytes` is not a power of two.
 
-**Called from** `protocol/assertion/assertion_checkers.py` (`_check_address`,
-`_check_write_pair`) to validate AWLEN/ARLEN geometry and WSTRB lane legality,
-and — notably, this is the one place a `coverage/` file imports directly from
-`assertion/` rather than through a shared feature plan —
-`multigent/verifier_tool/protocol/coverage/runtime.py` imports
-`axi_transfer_windows` directly (`from
-multigent.verifier_tool.protocol.assertion.axi import axi_transfer_windows`)
-to classify observed transfers into the same byte windows for coverage
-sampling. This is a shared pure-math utility, not a Feature Plan dependency;
-it does not contradict the "assertion/coverage/stimulus never call each
-other" rule in [`../../README.md`](../../README.md), which is about feature
-*matching*, not arithmetic helpers.
+The AXI4 component uses this geometry to validate AWLEN/ARLEN and WSTRB, to
+classify observed byte windows for coverage, and to drive response lanes.
+[`AXI4 component`](../components/axi4/)
 
 ## `assertion_checkers.py` — the executable rules
 
@@ -203,9 +199,7 @@ optional-ID rule when no response ID is physically bound.
   valid_reset_settle_cycles, stalls,
   standard_groups, features}`. **Called from**
   `../../orchestration/instrumentation.py:render_contract_generated_block` (via
-  `protocol_assertion_metadata`, see `generator.py` below) and directly in
-  `multigent/verifier_tool/tool_regression/unit/test_feature_plans.py` and
-  `multigent/verifier_tool/tool_regression/integration/test_standard_axi_protocols.py`.
+  `protocol_assertion_metadata`, see `generator.py` below).
 - `check_protocol_assertions(snapshot, plan, state) -> dict[str, int]` — the
   one per-cycle entry point. If the plan's reset is active, clears temporal
   state and runs `check_valid_low_during_reset` only after the declared
@@ -216,8 +210,7 @@ optional-ID rule when no response ID is physically bound.
   entry, `check_standard_signal_widths` plus the matching `check_axi4*`
   function selected by `group["profile"]`. **Called from**
   `../../orchestration/instrumentation.py`'s generated `_check_contract_assertions` (as
-  `_contract_check_protocol_assertions`) inside `_contract_generated_monitor`,
-  and directly in `multigent/verifier_tool/tool_regression/integration/test_standard_axi_protocols.py`.
+  `_contract_check_protocol_assertions`) inside `_contract_generated_monitor`.
 - `finalize_protocol_assertions(plan, state)` — thin wrapper over
   `finalize_protocol_checker_state`. **Called from** the generated
   `_finalize_contract_assertions` (as `_contract_finalize_protocol_assertions`),

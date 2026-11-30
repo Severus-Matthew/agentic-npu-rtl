@@ -1,0 +1,11 @@
+aliases: [sparse_attention, masked_sparse_attention, integer_sparse_attention]
+optional_concepts: {}
+baseline_concepts: [dimensions, operand_values, sparsity_patterns, attention_scores, stage_handoffs, output_values]
+starter_bins:
+  dimensions: [fixed_shape]
+  operand_values: [zero, positive, negative, minimum, maximum]
+  sparsity_patterns: [empty_row, singleton_row, partial_row, dense_row]
+  attention_scores: [zero_score, positive_score, negative_score]
+  stage_handoffs: [qk_to_scale_forwarded, active_mask_preserved, inactive_mask_zeroed, normalization_bypass_forwarded, value_reduction_consumed]
+  output_values: [zero_output, positive_output, negative_output]
+feature_groups: {}

@@ -1,0 +1,9 @@
+api: multigent.agents.verifier.VerifierAgent
+source_match: validation
+detail_pattern: 'patch \d+ \(finding_indices=\[[^\]]*\]\) must make a non-empty exact substitution, not a no-op'
+source_designs: [gemm_layer, banked_20x20_bf16_gemm]
+symptom: A source patch has no old-text anchor or replaces a span with identical text.
+applies_when: The active patch diagnostic identifies a source edit that makes no exact change.
+confirm: Use the supplied current draft and the active finding. Check whether the finding requires source, allowed metadata, or evidence that a prior edit already addresses it.
+repair: For a source fix use a nonempty exact anchor and provide the changed replacement that addresses the finding. Use the metadata edit path only for a genuine metadata change.
+limit: Every proposed edit should address the cited finding. For a finding already addressed, cite the concrete evidence in the current source.

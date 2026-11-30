@@ -1,8 +1,6 @@
-"""The "adapter" half of the memory/adapter/driver split -- see
-`operation_memory_adapter.py`'s module docstring for the full rationale.
-"""
+"""Public imports for the shared operation memory adapter."""
 
-from .operation_memory_adapter import (
+from ..._shared.operation_memory_adapter import (
     OperationMemoryAdapter,
     OperationMemoryAdapterError,
     build_address_windows,
@@ -11,6 +9,7 @@ from .operation_memory_adapter import (
     pack_words,
     unpack_words,
     word_count,
+    adapter_word_count,
 )
 
 __all__ = [
@@ -22,4 +21,5 @@ __all__ = [
     "pack_words",
     "unpack_words",
     "word_count",
+    "adapter_word_count",
 ]

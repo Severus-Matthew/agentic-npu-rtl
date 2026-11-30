@@ -1,0 +1,40 @@
+features:
+  reset_behavior:
+    category: lifecycle
+    scope: signal
+    match: {role: reset}
+    description: Exercise reset assertion, release, and the contract reset state.
+    assertion: {checker: outputs_match_declared_reset_values}
+    coverage:
+      bins:
+        - {name: asserted, intent: Observe reset in its asserted state.}
+        - {name: deasserted, intent: Observe reset in its deasserted state.}
+        - {name: release, intent: Observe the transition from reset into operation.}
+    stimulus: {strategy: reset_assert_release}
+
+operation_features:
+  reset_aborts_pending_job:
+    scope: operation
+    assertion: {checker: reset_aborts_pending_job}
+    coverage: {obligations: [reset_abort_phase, post_reset_purity]}
+    stimulus: {strategy: reset_abort_each_phase}
+
+operation_coverage:
+  reset_abort_phase:
+    description: Assert reset at every externally distinguishable job phase.
+    sample_unit: reset_edge
+    controllability: generated_job_schedule
+    dynamic_bins: input_phases
+    bins:
+      - {name: idle, intent: Reset with no accepted job.}
+      - {name: compute, intent: Reset after all inputs and before first output.}
+      - {name: output, intent: Reset after at least one accepted result beat.}
+
+  post_reset_purity:
+    description: Prove reset-discarded work cannot complete or contaminate a later legal job.
+    sample_unit: reset_recovery_job
+    controllability: generated_abort_then_clean_job
+    bins:
+      - {name: no_ghost_completion, intent: Aborted work emits no completion.}
+      - {name: no_ghost_output, intent: Aborted work emits no accepted result.}
+      - {name: clean_recovery_job, intent: The next legal job matches only post-reset accepted inputs.}

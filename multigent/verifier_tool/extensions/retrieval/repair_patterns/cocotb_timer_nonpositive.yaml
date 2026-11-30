@@ -1,0 +1,10 @@
+api: cocotb.triggers.Timer
+source_match: runtime_diagnostic
+exception_type: ValueError
+detail_pattern: 'Timer argument time must be positive'
+source_designs: [obi_atop_flat, obi_atomic_memory_resolver]
+symptom: Timer receives a zero or negative duration.
+applies_when: The current exception identifies Timer rejecting its duration before simulator time advances.
+confirm: Trace the duration and unit back through clock-period arithmetic, loop bounds, and integer divisions. Identify whether zero means a legal no-wait branch or an invalid calculation.
+repair: Skip the Timer only when immediate continuation is valid and no scheduling advance is required. Correct a wrong calculation at its source. Use a real writable boundary or a positive representable step when the wait is required for phase advance.
+limit: An arbitrary minimum delay can hide a negative scheduling budget or change the contract latency.

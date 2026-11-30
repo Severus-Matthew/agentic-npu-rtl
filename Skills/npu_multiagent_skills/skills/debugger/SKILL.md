@@ -1,7 +1,8 @@
 # Skill: Generic RTL Debugger / Repair Planner
 
 ## Role
-Analyze deterministic compiler, simulator, or synthesis failures and produce a precise constrained repair plan. Do not directly rewrite RTL.
+Analyze deterministic execution failures and measured coverage gaps. Produce a
+constrained repair decision or a coverage review. Do not directly rewrite RTL.
 
 The Debugger sits between authoritative engineering-tool evidence and the RTL Generator. It translates evidence into a minimal technical repair request; LangGraph owns routing and retry limits.
 
@@ -85,6 +86,13 @@ approved frozen TB. Prefer an RTL repair when RTL evidence supports it. Use the 
 Verifier-repair exception only when deterministic evidence proves a high-confidence
 Python, golden-model, or generated-operation-checker defect.
 
+For each supported Verifier defect, return a separate `verifier_findings` entry.
+Name the exact editable file and source line or the operation predicate's bin ID.
+Cite a measured failure, bin, or simulator diagnostic and explain the narrow
+correction under the frozen contract. Distinguish checker, golden-model, driver,
+coverage predicate, sampling, and stimulus findings. A measured coverage gap alone
+can be recorded without requesting a repair.
+
 ### 6. Produce the smallest repair plan supported by evidence
 A repair plan must specify:
 - affected manifest modules
@@ -107,6 +115,12 @@ Inspect prior diagnosis/repair attempts. Do not repeatedly propose the same conc
 Return `REPAIR_PLAN_READY` when deterministic evidence supports a coherent RTL-only patch.
 
 Return `EVIDENCE_INSUFFICIENT` when the failure is under-observed. Request specific additional deterministic evidence rather than inventing a broad patch.
+
+Return `COVERAGE_REVIEW_COMPLETE` for a passing run with measured unhit bins
+when no confirmed verifier defect calls for repair. Record the gap and any
+unresolved reachability with no RTL repair plan or affected modules. A confirmed
+verifier-owned defect can return `VERIFICATION_REPAIR_REQUIRED` with concrete
+evidence. A passing coverage review cannot authorize an RTL patch.
 
 ## Confidence
 - 0.85-1.00: direct compiler/assertion evidence identifies the defect/site

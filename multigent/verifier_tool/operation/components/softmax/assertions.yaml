@@ -1,0 +1,13 @@
+external_invariants: [softmax.output_range, softmax.excluded_zero, softmax.empty_row_zero, softmax.equal_scores, softmax.score_order, softmax.floor_mass_bound, softmax.equal_rows]
+feature_checks:
+  row_patterns: [max subtraction and normalization use only the same logical row and exclude masked elements]
+  mask_patterns: [keep is not a zero score; excluded elements contribute neither to row max nor denominator]
+  exp_domain: [delta scale LUT indexing clipping and integer conversion follow the explicit contract]
+  normalization: [probabilities use the declared denominator conversion division rounding and saturation; fully masked rows follow their zero policy]
+required_properties:
+  oracle_equivalence:
+    applies_when: always
+    check: Every probability matches the independently evaluated fixed-point arithmetic. Floating-point softmax is a separate quality model and cannot silently replace the bit-accurate oracle.
+  stage_boundary:
+    applies_when: only final probabilities are externally observable
+    check: Intermediate reference traces aid diagnosis but do not establish separately observed internal max exp or denominator assertions.

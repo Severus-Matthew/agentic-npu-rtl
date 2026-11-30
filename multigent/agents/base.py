@@ -185,6 +185,8 @@ class APIAgent:
         return value
 
     def _client(self) -> OpenAI:
+        if os.getenv("NPU_AGENT_OFFLINE", "").strip().lower() in {"1", "true", "on"}:
+            raise AgentRuntimeError("API access is disabled by NPU_AGENT_OFFLINE")
         api_key = os.getenv("OPENAI_API_KEY")
         if not api_key:
             raise AgentRuntimeError(
@@ -200,6 +202,7 @@ class APIAgent:
         return OpenAI(
             api_key=api_key,
             base_url=self._base_url(),
+            max_retries=0,
             timeout=float(self.config.timeout_seconds),
             http_client=cast(Any, http_client),
         )

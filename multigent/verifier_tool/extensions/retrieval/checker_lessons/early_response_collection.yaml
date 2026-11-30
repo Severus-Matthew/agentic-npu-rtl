@@ -1,0 +1,8 @@
+id: check.early_response_collection
+domains: [protocol]
+query: 'response collected late|response already accepted|late response collector|early response capture|one.cycle response|response.{0,20}while issuing|response pulses?.{0,24}after (?:all )?(?:requests|transfers) (?:are )?driven|ready.{0,24}from.{0,14}previous'
+source_designs: [dma, dma_flat_wrapper, opentitan_dma_abort_and_chunking, obi_to_apb, obi_to_apb_bridge, obi_to_apb_flat_wrapper]
+applies_when: A response can transfer before a response-specific coroutine starts, including when READY stays high from the previous transaction.
+check: Start the response collector before issuing the request, or hold READY low until an active collector can sample the accepting edge when the contract allows backpressure. Associate all observed responses with accepted requests.
+stimulus: Issue two legal requests with distinct response IDs. Exercise the minimum response latency and keep READY high across requests in one test. Contrast the full trace with the receiver's window when it starts a cycle late.
+limit: Use the actual response contract. An unbackpressured pulse requires observation before it can occur. A timeout alone leaves the cause unresolved.

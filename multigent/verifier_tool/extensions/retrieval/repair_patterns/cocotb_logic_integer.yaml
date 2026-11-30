@@ -1,0 +1,15 @@
+api: cocotb.types.Logic.integer
+exception_type: AttributeError
+source_match: attribute
+attribute_path: value.integer
+detail_pattern: >-
+  'Logic' object has no attribute 'integer'
+source_designs: [csrng_cmd_flat, csrng_main_sm, csrng_command_lifecycle]
+symptom: A Cocotb Logic value rejects access to the integer attribute.
+applies_when: The failing source reads value.integer at the reported Logic error.
+confirm: Inspect the failing expression and check how the contract treats unknown signal values.
+repair: >-
+  Convert known binary observations with int(signal.value) or int(value) for an
+  already captured Logic. Exercise both binary values and the required behavior
+  for an unresolved value.
+limit: The integer conversion of an unresolved Logic value can raise. Preserve the contract's unknown-value policy.

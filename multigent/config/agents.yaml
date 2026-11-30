@@ -25,7 +25,3 @@ agents:
     shared_skill: project_contract
     role_skill: ppa_optimizer
     model: gpt-5.3-codex
-  experiment_evaluator:
-    shared_skill: project_contract
-    role_skill: experiment_evaluator
-    model: gpt-5.3-codex

@@ -18,7 +18,7 @@ from .schema import validate_resolved_feature_plan
 
 def _control_plane_signals(standard_groups: list[Mapping[str, Any]]) -> dict[str, dict[str, str]] | None:
     """Flatten the one AXI4-Lite subordinate (control) group's compiled
-    channels into the shape `control_plane_sequence_tracker.py` expects:
+    channels into the shape the control-plane sequence tracker expects:
     `{kind: {valid, ready, addr|data}}`. Returns None if this interface has no
     such group (i.e. no operation here can use `control_plane_sequence`)."""
 

@@ -7,6 +7,7 @@ policies:
     description: Event that accepts a command and starts a legal job.
     choices:
       valid_ready_handshake: Accept command content on a sampled VALID and READY transfer.
+      stream_transfers: A fixed-shape ready/valid job receives its declared inputs directly. There is no command endpoint.
       control_plane_sequence: Job starts when the declared control_plane_sequence.job_start action list completes (e.g. a register-mapped ap_start write on a black-box AXI4-Lite control interface). No opcode/legal_values concept exists for this source.
   job_overlap:
     description: Whether another command can be accepted while a job is active.
@@ -20,11 +21,13 @@ policies:
     description: Shape of the bound completion indication, when one is present.
     choices:
       pulse: Completion lasts exactly one sampled cycle.
+      output_transfers: The final declared output transfer completes the job without a separate status signal.
       control_plane_sequence: No dedicated completion signal exists; completion is observed only through the declared control_plane_sequence.job_complete poll, per job_acceptance=control_plane_sequence.
   completion_timing:
     description: Timing relative to the final accepted result or memory write response.
     choices:
       next_cycle_after_retirement: Completion appears in the next sampled cycle after final retirement.
+      on_final_output_transfer: Completion occurs on the final accepted output beat.
       observed_via_poll: Completion is confirmed only at the granularity of a back-to-back register poll, not an exact cycle -- the RTL's completion wire is internal (a black box from the verification boundary) and only reachable by repeatedly reading a control register. Structurally weaker than next_cycle_after_retirement by construction, never a substitute for it when a real completion signal exists.
   illegal_command_behavior:
     description: Handling of an accepted command outside the declared legal-value set.

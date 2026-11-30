@@ -11,7 +11,7 @@ import shutil
 import subprocess
 from multigent.tools.process import run_process
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 
 FAILURE_CLASSES = {
@@ -84,13 +84,24 @@ def run_verilator_lint(
     top_module: str,
     report_path: Path | None = None,
     timeout_seconds: int = 120,
+    source_files: Sequence[Path] | None = None,
+    include_dirs: Sequence[Path] = (),
+    hdl_language: str | None = None,
 ) -> dict[str, Any]:
     """Lint/elaborate every SystemVerilog file under ``rtl_dir`` with Verilator."""
 
     rtl_dir = rtl_dir.resolve()
-    sources = sorted(rtl_dir.rglob("*.sv"))
+    sources = (sorted(rtl_dir.rglob("*.sv")) if source_files is None
+               else [Path(path).resolve() for path in source_files])
     if not sources:
         raise FileNotFoundError(f"No SystemVerilog sources found under {rtl_dir}")
+    if len(set(sources)) != len(sources) or any(not path.is_file() for path in sources):
+        raise ValueError("RTL sources must be existing, unique files in dependency order")
+    includes = [Path(path).resolve() for path in include_dirs]
+    if any(not path.is_dir() for path in includes):
+        raise ValueError("RTL include directories must exist")
+    if hdl_language not in {None, "1364-2005", "1800-2017"}:
+        raise ValueError("Unsupported explicit HDL language")
 
     executable = shutil.which("verilator")
     if executable is None:
@@ -112,10 +123,11 @@ def run_verilator_lint(
     command = [
         executable,
         "--lint-only",
-        "--sv",
+        *(["--sv"] if hdl_language is None else ["--language", hdl_language]),
         "-Wno-fatal",
         "--top-module",
         top_module,
+        *[f"-I{path}" for path in includes],
         *[str(path) for path in sources],
     ]
     try:

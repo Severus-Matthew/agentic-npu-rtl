@@ -1,47 +1,48 @@
 # Protocol Domain
 
-One of `verifier_tool`'s three verification domains (`protocol`, `lifecycle`,
-`operation` — see [`../README.md`](../README.md) for the full architecture
-narrative). This folder holds the **complete, independent implementation of
-protocol-level verification** — generic ready/valid handshakes plus the
-standard AXI4, AXI4-Lite, and AXI4-Stream profiles — split by verification
-type into its three subfolders:
+The Protocol domain builds stimulus and checks assertions and coverage from
+frozen interface bindings. Each protocol implementation lives in its own
+package under [`components/`](components/).
 
-- [`assertion/`](assertion/README.md) — protocol-level runtime checkers
-  (`check_axi4`/`check_axi4_lite`/`check_axi4_stream`, stall stability,
-  generic handshake invariants) and the code that renders them into the
-  generated testbench.
-- [`coverage/`](coverage/README.md) — protocol coverage obligation templates
-  and the runtime monitor that samples them.
-- [`stimulus/`](stimulus/README.md) — scenario planning plus the actual
-  cocotb-executing drivers, split into `drivers/` (protocol-specific BFMs:
-  `axi_lite.py`, `axi4_outstanding.py`, `custom_mmio.py`, plus
-  `axi_lite_control.py` for non-destructive control-bus probes and the shared
-  `_bus_binding.py` / `_completion_scheduler.py`), `adapter/` (the
-  operation-contract-aware address-window and value-packing layer,
-  `OperationMemoryAdapter`), and `memory/` (the raw byte store, a re-export of
-  `cocotbext.axi.memory.Memory`) — see `stimulus/README.md` for why that
-  three-layer split exists.
+| Profile | Component | Simulator transport or diagnostic |
+|---|---|---|
+| AXI4 | [`axi4/`](components/axi4/) | [Outstanding responder and memory driver](components/axi4/driver.py) |
+| AXI4-Lite | [`axi4_lite/`](components/axi4_lite/) | [Memory driver](components/axi4_lite/driver.py) and [control probes](components/axi4_lite/control_probes.py) |
+| AXI4-Stream | [`axi4_stream/`](components/axi4_stream/) | [Shared ready/valid transfers](components/ready_valid/driver.py) |
+| Ready/valid | [`ready_valid/`](components/ready_valid/) | [Role-bound transfer driver](components/ready_valid/driver.py) |
+| Custom MMIO | [`custom_mmio/`](components/custom_mmio/) | [Contract-defined memory driver](components/custom_mmio/driver.py) |
+| APB | [`apb/`](components/apb/) | [Completion diagnostics](components/apb/completion_diagnostics.py) for the generic event path |
 
-Each subfolder independently consumes the Protocol Feature Plan built by
-`build_protocol_feature_plan()` (see
-[`../pool/feature_plans/README.md`](../pool/feature_plans/README.md)) and the
-role/protocol-profile bindings compiled by
-[`../pool/role_pool/README.md`](../pool/role_pool/README.md).
-Feature selection never flows from assertion to coverage or stimulus. The one
-deliberate implementation-level reuse is pure AXI transfer geometry from
-`assertion/axi.py`, which the coverage runtime imports so assertions and
-coverage classify byte windows identically.
+The [assertion](assertion/README.md), [coverage](coverage/README.md), and
+[stimulus](stimulus/README.md) packages expose common pipeline entry points.
+[`_shared/`](_shared/) holds transfer geometry, signal-width traversal,
+scenario selection, and sampling primitives used across profiles.
+The shared [operation memory adapter](_shared/operation_memory_adapter.py)
+handles address windows and value packing for the memory drivers.
+The [Protocol Feature Plan](../pool/feature_plans/README.md) compiles the
+obligations consumed by the three entry points.
 
-## Why domain-first
+## Transport, adaptation, and campaigns
 
-This folder (and its `operation`/`lifecycle` siblings) replaced an earlier
-layout where `assertion/`, `coverage/`, and `stimulus/` were the top-level
-folders, each with its own `protocol`/`lifecycle`/`operation` subfolder. That
-made "everything about AXI" span three different top-level folders. The
-orchestrators that genuinely cut across all three domains at once
-(`render_contract_generated_block`, `get_coverage_tracker`,
-`run_code_owned_verification_campaign`) do **not** live under `protocol/`,
-`operation/`, or `lifecycle/` — they live in
-[`../orchestration/README.md`](../orchestration/README.md), since they belong
-to none of the three individually.
+A responder accepts declared wire transactions and produces protocol
+responses. The AXI4 responder, for example, takes a physical AXI4 group,
+request counts, and a response policy. A bridge can use it independently of a
+tensor model. An operation memory adapter maps tensor elements to address
+windows and bus bytes. Changing the operation from MatMul to a vector
+operation changes the operation contract and adapter bindings. The same
+responder can serve both when their protocol requirements match.
+
+The [campaign](../orchestration/README.md) connects these roles to the job's
+lifecycle and reference comparison.
+
+## Adding a profile or check
+
+Resolve the clock, roles, fields, transfer edge, and ordering from the
+[interface bindings](../pool/role_pool/README.md). Put wire-level behavior in
+the matching component package. A standard profile connects interface field
+definitions in its `profile.yaml` with obligations in its `features.yaml`.
+Use [protocol events](evidence.py) for a contract-defined profile with explicit
+acceptance and completion predicates.
+For a new bin, define applicability in the plan and connect the predicate to
+the measured snapshot or event in the coverage monitor. Validate a legal hit
+and a nearby event that should leave the bin untouched.

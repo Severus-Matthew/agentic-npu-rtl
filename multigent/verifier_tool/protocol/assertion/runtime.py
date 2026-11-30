@@ -105,6 +105,8 @@ def check_protocol_assertions(
     snapshot: Mapping[str, Any],
     plan: Mapping[str, Any],
     state: MutableMapping[str, Any],
+    *,
+    reset_active_edge: bool = False,
 ) -> dict[str, int]:
     """Run the selected protocol assertion checkers for one sampled cycle."""
 
@@ -117,20 +119,26 @@ def check_protocol_assertions(
         and int(bool(snapshot[reset])) == int(active)
     )
     if reset_active:
-        # The generated monitor also sends a reset-only snapshot on the
-        # rising edge. Count only full falling-edge observations; otherwise
-        # a pipelined reset appears to settle twice as fast as the DUT clock.
+        # Synchronous DUT-driven outputs are due after the active edge.
+        # Keep the pre-edge sampling schedule for testbench-driven inputs.
+        edge_valids = plan.get("reset_edge_valid_signals", ())
         has_valid_sample = any(
             signal in snapshot for signal in plan.get("valid_signals", ())
         )
-        active_samples = int(state.get("_reset_active_samples", 0)) + int(has_valid_sample)
+        active_samples = int(state.get("_reset_active_samples", 0)) + int(
+            has_valid_sample and not reset_active_edge
+        )
+        active_edges = int(state.get("_reset_active_edges", 0)) + int(reset_active_edge)
         state.clear()
         state["_reset_active_samples"] = active_samples
+        if edge_valids:
+            state["_reset_active_edges"] = active_edges
+        elapsed = active_edges if reset_active_edge else active_samples
         eligible_valids = tuple(
             str(signal)
             for signal in plan.get("valid_signals", ())
-            if active_samples
-            > int(
+            if (signal in edge_valids) == reset_active_edge
+            and elapsed > int(
                 plan.get("valid_reset_settle_cycles", {}).get(
                     signal, plan.get("reset_settle_cycles", 0)
                 )
@@ -146,6 +154,7 @@ def check_protocol_assertions(
         return {}
 
     state.pop("_reset_active_samples", None)
+    state.pop("_reset_active_edges", None)
     if plan.get("event_correlations"):
         state["_protocol_cycle"] = int(state.get("_protocol_cycle", -1)) + 1
 

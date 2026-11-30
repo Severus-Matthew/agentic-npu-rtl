@@ -1,0 +1,13 @@
+api: multigent.agents.verifier.VerifierAgent
+source_match: validation
+detail_pattern: '\bpatch \d+ may not edit pipeline-generated TB blocks\b'
+source_designs: []
+symptom: A local edit intersects a pipeline-generated testbench block.
+applies_when: The patch validator rejects an edit targeting a generated TB region.
+confirm: Locate the generated block markers and find the owned source or supported metadata field that supplies the intended change.
+repair: >-
+  Move the edit to the relevant owned source or modify the supported artifact
+  metadata. Let the pipeline regenerate its monitor or helper blocks. Check
+  that the resulting patch passes ownership validation and implements the
+  requested behavior.
+limit: A generated block may be necessary to inspect the runtime interface. Its source remains pipeline-owned.

@@ -1,0 +1,13 @@
+id: check.grant_on_acceptance_edge
+evidence: checker_counterexample
+domains: [protocol, lifecycle]
+query: '(?:grant|gnt).{0,35}(?:in.flight|pending|acceptance)|(?:in.flight|pending|acceptance).{0,35}(?:grant|gnt)|split.{0,16}response.{0,20}contract failure'
+source_designs: [obi_to_apb_flat_wrapper, obi_to_apb]
+applies_when: A grant participates in accepting a request, then the contract blocks further grants while that request remains outstanding.
+check: >-
+  Qualify the accepting edge using the pre-edge empty/available state and the
+  sampled request and grant. Apply the busy restriction starting on subsequent
+  samples until the frozen completion boundary. Check response payload, error,
+  and identity against the accepted request and associated completed work.
+stimulus: Exercise a legal grant on the first acceptance edge, a stall while the transaction is pending, and recovery after completion. Include a near-miss trace with grant high during a subsequent pending sample.
+limit: Bind the exact capacity, completion boundary, and same-edge retirement or replacement rules from the contract.

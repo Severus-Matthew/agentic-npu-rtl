@@ -33,12 +33,13 @@ components:
     entrypoint: multigent.verifier_tool.operation.stimulus.stimulus_generator:evaluate_canonical_operation
     domains: [operation]
     execution_owner: pipeline
+    dependency_callable: true
     description: Evaluate a supported operation from accepted canonical inputs and emit golden output and trace.
     supported_profiles: ['*']
     capabilities: [golden_output, golden_trace, matrix_multiply, qk_score, sparse_attention, post_operations, block_matmul, softmax]
     tags: [golden_model]
     match_terms: [mathematical result, golden output, golden trace, matrix multiply, qk score, sparse attention]
-    limitations: [The operation metadata and every non-scalar stage must be supported by the code-owned evaluator.]
+    limitations: [The operation metadata and every non-scalar stage must be supported by the code-owned reference computation.]
     auto_reuse: true
 
   - id: operation.solver.compiled_formula
@@ -47,6 +48,7 @@ components:
     entrypoint: multigent.verifier_tool.operation.stimulus.stimulus_generator:generate_solver_compiled_stimulus_for_bin
     domains: [operation]
     execution_owner: pipeline
+    dependency_callable: true
     description: Use Z3 and the compiled formula DAG to generate stimulus for a declared operation bin.
     supported_profiles: ['*']
     capabilities: [constraint_solving, targeted_stimulus, reachability_proof, scalar_formula]
@@ -61,6 +63,7 @@ components:
     entrypoint: multigent.verifier_tool.operation.stimulus.stimulus_generator:generate_canonical_stimulus_suite
     domains: [operation]
     execution_owner: pipeline
+    dependency_callable: true
     description: Combine directed, solver-targeted, randomized, and discriminating canonical cases.
     supported_profiles: ['*']
     capabilities: [directed_stimulus, randomized_stimulus, targeted_stimulus, discriminating_stimulus]
@@ -75,6 +78,7 @@ components:
     entrypoint: multigent.verifier_tool.pool.operation_metadata.formula:compile_formula
     domains: [operation]
     execution_owner: pipeline
+    dependency_callable: true
     description: Compile an Architect-declared integer scalar formula into shared Z3 and concrete semantics.
     supported_profiles: ['*']
     capabilities: [scalar_formula, solver_ir, concrete_evaluation]
@@ -82,3 +86,17 @@ components:
     match_terms: [post operation formula, scalar transform, formula dag, new activation]
     limitations: [Rejects unsupported stateful, temporal, real-valued, or externally defined semantics.]
     auto_reuse: true
+
+  - id: operation.solver.explicit_dag
+    component_type: constraint_solver
+    abi: explicit_solver_dag_v1
+    entrypoint: multigent.verifier_tool.operation.stimulus.solver_dag:OperationSolverDAG
+    domains: [operation]
+    execution_owner: verifier_extension
+    description: Execute an LLM-authored native Z3 DAG, solve each bin and extract logical stimulus with mandatory independent concrete replay. The same exact predicates can classify accepted input values after output checking.
+    supported_profiles: ['*']
+    capabilities: [explicit_solver_dag, targeted_stimulus, constraint_solving]
+    tags: [solver, stimulus, formula_dag]
+    match_terms: [solver dag, targeted stimulus, reachable bin, overflow, boundary, piecewise]
+    limitations: [The LLM must author contract-faithful stages and legal constraints. This is not automatic Python translation or an oracle for unknown arithmetic. Model correspondence and replay remain review obligations. No runtime coverage is recorded by this helper.]
+    auto_reuse: false

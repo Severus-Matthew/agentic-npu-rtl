@@ -7,7 +7,7 @@ structured handoff objects; nodes return partial updates and LangGraph owns rout
 from __future__ import annotations
 
 import operator
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 
 
 class HardwareDesignState(TypedDict, total=False):
@@ -37,6 +37,8 @@ class HardwareDesignState(TypedDict, total=False):
     verifier_status: str
     verifier_result: dict[str, Any]
     verifier_draft: dict[str, Any]
+    verifier_domain_checkpoint: dict[str, Any] | None
+    verifier_generation_trace: dict[str, Any]
     verifier_addressed_findings: list[int]
     verifier_review_status: str
     verifier_review_result: dict[str, Any] | None
@@ -45,8 +47,12 @@ class HardwareDesignState(TypedDict, total=False):
     verification_status: str
     verification_evidence: dict[str, Any] | None
     verification_only: bool
+    simulation_feedback_mode: Literal["debugger", "verifier"]
+    stimulus_closure: dict[str, Any]
+    max_stimulus_repair_iterations: int
 
     debugger_status: str
+    debugger_verifier_findings: list[dict[str, Any]]
     diagnosis: dict[str, Any] | None
     repair_plan: dict[str, Any] | None
 

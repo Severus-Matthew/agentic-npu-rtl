@@ -7,7 +7,7 @@ from .stimulus_generator import (
     resolved_control_plane_probe_plan,
     resolved_operation_transport_variants,
 )
-from .cocotb import (
+from ..components.ready_valid.driver import (
     ProtocolDriveError,
     collect_protocol_field_values,
     collect_protocol_transfers,

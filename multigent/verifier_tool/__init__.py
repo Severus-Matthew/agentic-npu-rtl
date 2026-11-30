@@ -17,6 +17,23 @@ def _module(path: str, *names: str) -> dict[str, tuple[str, str]]:
 
 _EXPORTS: dict[str, tuple[str, str]] = {
     **_module(
+        "multigent.verifier_tool.operation.assertion.comparison",
+        "operation_outputs_match",
+    ),
+    **_module(
+        "multigent.verifier_tool.operation.stimulus.solver_dag",
+        "OperationSolverDAG", "SolverDAGError", "SolverTargetResult", "record_solver_fallback",
+    ),
+    **_module(
+        "multigent.verifier_tool.orchestration.epochs",
+        "EpochEvidenceError", "partition_reset_epochs",
+    ),
+    **_module(
+        "multigent.verifier_tool.orchestration.evidence",
+        "RuntimeEvidenceError", "capture_public_port_trace", "execute_checked_ready_valid_job",
+        "PublicTraceProgress", "public_trace_cycle_budget",
+    ),
+    **_module(
         "multigent.verifier_tool.operation.assertion.external",
         "assert_external_operation_invariants",
     ),
@@ -32,6 +49,7 @@ _EXPORTS: dict[str, tuple[str, str]] = {
     **_module(
         "multigent.verifier_tool.components",
         "ComponentCatalogError",
+        "ComponentExtensionError", "LocalComponentRegistry", "validate_local_component_sources",
         "ComponentSpec",
         "build_contract_local_component_manifests",
         "component_call_contract",
@@ -138,28 +156,15 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "bound_debugger_evidence",
         "build_failed_run_artifacts",
         "build_verifier_debugger_feedback",
+        "execution_failure_feedback",
         "validate_verifier_debugger_feedback",
-    ),
-    **_module(
-        "multigent.verifier_tool.qualification",
-        "QUALIFICATION_CATALOG_PATH",
-        "build_qualification_evidence",
-        "load_qualification_catalog",
-        "qualification_catalog_hash",
-        "qualification_pytest_nodeids",
-        "qualification_source_hash",
-        "validate_qualification_evidence",
     ),
     **_module(
         "multigent.verifier_tool.manifest",
         "QUALIFICATION_CATALOG_VERSION",
         "TAXONOMY_VERSION",
-        "TaxonomyReleaseError",
-        "build_trial_manifest",
         "compile_verification_manifest",
         "manifest_hash",
-        "require_release_ready",
-        "validate_release_gate",
     ),
     **_module(
         "multigent.verifier_tool.pool.diagnostics",
@@ -288,9 +293,11 @@ _EXPORTS: dict[str, tuple[str, str]] = {
         "capture_contract_snapshot",
         "contract_coverage",
         "get_coverage_tracker",
+        "get_component_registry",
         "normalize_verification_value",
         "observe_contract_reset_snapshot",
         "record_stimulus",
+        "record_operation_solver_result",
         "sample_contract_snapshot",
         "sample_extension_coverage",
         "sample_operation",

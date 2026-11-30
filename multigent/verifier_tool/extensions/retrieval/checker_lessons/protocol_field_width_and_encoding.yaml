@@ -1,0 +1,8 @@
+id: check.protocol_field_width_and_encoding
+domains: [protocol]
+query: 'field width|signal width|bus width|response encod|burst encod|strobe width'
+source_designs: [gemm_golden, int8_gemm, int8_gemm_hls_golden]
+applies_when: The standard profile and concrete public port bindings define legal signal widths or code values.
+check: Validate the elaborated widths against the configured profile and check emitted encodings on the matching qualified event.
+stimulus: Exercise each declared class of response or transfer size where the environment can legally elicit it.
+limit: Structural width defects and runtime encoding defects require different kinds of evidence. Use the contract to resolve optional fields.

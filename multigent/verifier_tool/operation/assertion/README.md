@@ -1,5 +1,10 @@
 # Assertion / Operation
 
+Operation assertions check independently computed expectations against DUT
+results captured at public boundaries. Use the [component map](../README.md)
+to find the arithmetic owner. The assertion wrapper connects that model to
+the real DUT result and the checked-job ledger.
+
 Code-owned generation of the **one** central golden-result comparison for a
 catalog-recognized operation (matrix multiply, QK, scale, binary mask,
 indexed block contraction, softmax, and restricted sparse attention),
@@ -40,6 +45,10 @@ adding a concept to `operation_features.yaml` without adding matching prose to
 `assertions.yaml` is legal but leaves the Architect/Verifier prompt silent
 about that feature's intended correctness property.
 
+The catalogs resolve component-local `features.yaml` and `assertions.yaml`
+fragments listed in their family indexes. See the
+[operation source map](../README.md#attention-verification-sources).
+
 ## `catalog.py`
 
 - `OPERATION_ASSERTION_CATALOG_PATH: Path` — `assertions.yaml` next to this
@@ -54,11 +63,8 @@ about that feature's intended correctness property.
   lists; each family's `required_properties` entry must have non-empty
   `applies_when` and `check` strings. Raises `ValueError` on any violation —
   this runs at import/first-call time, so a malformed catalog fails fast
-  rather than producing an empty prompt section. Exported from the facade;
-  called directly in `multigent/verifier_tool/tool_regression/integration/test_operation_coverage.py` and
-  `tool_regression/unit/test_sparse_attention_operation.py` (asserts the
-  recognized families and their `feature_checks`/`required_properties`
-  shape) and internally by `render_operation_assertion_catalog` below.
+  rather than producing an empty prompt section. Exported from the facade and
+  called by `render_operation_assertion_catalog` below.
 
 - `render_operation_assertion_catalog() -> str` — flattens the loaded catalog
   into human-readable lines: one `- <family> predefined assertions:` header,
@@ -111,9 +117,14 @@ silently inserted into the built-in Operation Feature Plan.
   1. Normalizes `expected`/`observed` via
      `normalize_verification_value` (imported into the generated block as
      `_contract_normalize_verification_value`).
-  2. Emits **one** `assert observed_value == expected_value` under the fixed
+  2. Emits **one** `assert _contract_operation_outputs_match(...)` under the fixed
      comment `# OPERATION ASSERTION [central_golden_equivalence]` — this is
      the central numerical equivalence check; it is never repeated per feature.
+     `comparison.py` defaults to exact equality and applies only a frozen
+     `maximum_absolute_error_raw_lsb` to logical output integers when declared.
+     Shape, count, keys, status and encoded-word dictionaries remain exact.
+     A single-operation global numerical contract is unambiguous; a global
+     tolerance is never spread across multiple unrelated operations.
      The runtime also executes the independent external invariants above.
   3. For each `(operation, features)` pair, emits
      `if <operation> in operations:` followed by one
@@ -126,13 +137,10 @@ silently inserted into the built-in Operation Feature Plan.
   4. Forwards the recorded stimulus to
      `record_stimulus`/`sample_operation` (imported as
      `_contract_runtime_record_stimulus` / `_contract_runtime_sample_operation`)
-     so coverage sampling and the stimulus ledger see the same transaction.
+     so the ledger and canonical coverage reference the same checked job.
+     The sampling helper uses the tracker's recorded evidence for bin values.
 
   **Called only from** `../../orchestration/instrumentation.py:render_contract_generated_block`.
-  Not called directly by any agent or test; its output is exercised indirectly
-  by every test in `multigent/verifier_tool/tool_regression/unit/test_canonical_operation.py`,
-  `test_operation_sampling.py`, and `test_tb_instrumentation.py` that execs a
-  rendered block and then invokes `_contract_record_checked_stimulus`.
 
 ## `assertions.yaml`
 
@@ -203,10 +211,6 @@ the actual code-owned ID.
   `render_operation_assertion_catalog` (prompt text), never
   `known_operation_features` or `render_operation_assertion_lines` directly —
   those stay behind the instrumentation boundary.
-- `multigent/verifier_tool/tool_regression/integration/test_operation_coverage.py` exercises `catalog.py` directly.
-  `test_canonical_operation.py`, `test_operation_sampling.py`, and
-  `test_tb_instrumentation.py` exercise `generator.py` only indirectly, through
-  `render_contract_generated_block`/`install_contract_generated_block`.
 
 ## See also
 

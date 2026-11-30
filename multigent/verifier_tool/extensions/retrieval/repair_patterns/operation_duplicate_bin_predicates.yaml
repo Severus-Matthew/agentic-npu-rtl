@@ -1,0 +1,9 @@
+api: multigent.verifier_tool.operation.coverage.plan
+source_match: validation
+detail_pattern: "bins '[^']+' and '[^']+' use the identical predicate;"
+source_designs: [gemm_layer, banked_20x20_bf16_gemm, obi_atop_flat, obi_atomic_memory_resolver, tlul_sram_flat, tlul_sram_integrity_adapter]
+symptom: Two named bins under one operation coverpoint declare the same predicate.
+applies_when: The operation coverage validator identifies the conflicting pair.
+confirm: Compare the named behaviors and their contributing observed fields and events. Find a legal trace where the distinct behaviors can be distinguished.
+repair: Express each required behavior with its own evidence-dependent predicate and check controls that distinguish their hits. If the contract declares two aliases for one requirement, resolve that ownership in the plan using the contract.
+limit: Cosmetic predicate changes and renaming cannot supply distinct behavior. Keep required obligations and record unresolved reachability.

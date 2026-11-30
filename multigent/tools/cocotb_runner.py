@@ -9,15 +9,31 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections import Counter
 import json
 import os
+from time import monotonic
 import xml.etree.ElementTree as ET
 import shutil
 import subprocess
 from multigent.tools.process import run_process
 import sys
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
+
+
+def _test_module_source_path(tests_dir: Path, module: str) -> Path:
+    """Map bare or tests-package module names to their owned source, no import."""
+    parts = module.split('.')
+    if not parts or any(not part.isidentifier() for part in parts):
+        raise ValueError(f'Invalid test module name {module!r}')
+    if len(parts) > 1 and parts[0] == tests_dir.name:
+        parts = parts[1:]
+    path = tests_dir.joinpath(*parts).with_suffix('.py').resolve()
+    if not path.is_relative_to(tests_dir.resolve()):
+        raise ValueError('Test module source escapes tests directory')
+    return path
+
 
 def run_cocotb_regression(
     *,
@@ -35,6 +51,10 @@ def run_cocotb_regression(
     coverage_report_path: Path | None = None,
     stimulus_ledger_report_path: Path | None = None,
     simulation_env: Mapping[str, str] | None = None,
+    source_files: Sequence[Path] | None = None,
+    include_dirs: Sequence[Path] = (),
+    hdl_language: str | None = None,
+    timescale_override: str | None = None,
 ) -> dict[str, Any]:
     """Build and run cocotb tests in a bounded worker subprocess."""
 
@@ -46,9 +66,19 @@ def run_cocotb_regression(
     build_dir.mkdir(parents=True, exist_ok=True)
     report_path.parent.mkdir(parents=True, exist_ok=True)
 
-    sources = sorted({*rtl_dir.rglob("*.sv"), *rtl_dir.rglob("*.v")})
+    sources = ([Path(path).resolve() for path in source_files] if source_files is not None
+               else sorted({*rtl_dir.rglob("*.sv"), *rtl_dir.rglob("*.v")}))
     if not sources:
         raise FileNotFoundError(f"No Verilog/SystemVerilog sources found under {rtl_dir}")
+    if len(set(sources)) != len(sources) or any(not path.is_file() for path in sources):
+        raise ValueError("Explicit RTL sources must be existing, unique files in dependency order")
+    includes = [Path(path).resolve() for path in include_dirs]
+    if any(not path.is_dir() for path in includes):
+        raise ValueError("RTL include directories must exist")
+    if hdl_language not in {None, "1364-2005", "1800-2017"}:
+        raise ValueError("Unsupported explicit HDL language")
+    if timescale_override not in {None, "1ns/1ps"}:
+        raise ValueError("Unsupported timescale override")
     if not test_modules:
         raise ValueError("At least one cocotb test module is required")
 
@@ -87,6 +117,9 @@ def run_cocotb_regression(
     config = {
         "public_signals": public_signals,
         "sources": [str(path) for path in sources],
+        "include_dirs": [str(path) for path in includes],
+        "hdl_language": hdl_language,
+        "timescale_override": timescale_override,
         "top_module": top_module,
         "tests_dir": str(tests_dir),
         "reference_dir": str(reference_dir),
@@ -201,6 +234,82 @@ def run_cocotb_regression(
     return result
 
 
+def run_cold_cocotb_regression(**options: Any) -> dict[str, Any]:
+    """Run each one-test module in a clean simulator, then combine measured evidence."""
+    modules = options["test_modules"]
+    tests_dir = options["tests_dir"]
+    if not modules or len(set(modules)) != len(modules):
+        raise ValueError("Cold execution requires a unique, nonempty module list")
+    for module in modules:
+        tree = ast.parse(_test_module_source_path(tests_dir, module).read_text())
+        count = sum(isinstance(node, ast.AsyncFunctionDef) and any(
+            isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute)
+            and isinstance(d.func.value, ast.Name) and d.func.value.id == "cocotb"
+            and d.func.attr == "test" for d in node.decorator_list) for node in tree.body)
+        if count != 1:
+            result = dict(status="SIMULATION_FAILURE", failure_class="TESTBENCH_ERROR",
+                          tests=0, failures=0, test_modules=modules,
+                          worker_error="Cold execution requires exactly one cocotb test per module")
+            _write_json(options["report_path"], result)
+            return result
+    rows, records, coverages = [], [], []
+    deadline = monotonic() + options["timeout_seconds"]
+    for index, module in enumerate(modules):
+        remaining = int(deadline - monotonic())
+        if remaining < 1:
+            rows.append(dict(status="TIMEOUT", failure_class="SIMULATION_TIMEOUT", test_modules=[module]))
+            break
+        folder = options["build_dir"] / f"module-{index:03d}"
+        row = run_cocotb_regression(**{**options, "test_modules": [module], "build_dir": folder,
+            "report_path": folder / "simulation.json", "timeout_seconds": remaining,
+            "coverage_report_path": folder / "coverage.json",
+            "stimulus_ledger_report_path": folder / "ledger.json"})
+        rows.append(row)
+        coverages.append(row.get("functional_coverage", {}))
+        if (folder / "ledger.json").exists():
+            records.extend(json.loads((folder / "ledger.json").read_text())["records"])
+    hits = Counter()
+    for coverage in coverages:
+        hits.update(coverage.get("bin_hits", {}))
+    plan = options.get("coverage_plan") or {}
+    raw = {key: sum(c.get(key, 0) for c in coverages) for key in (
+        "samples", "operation_samples", "directed_operation_samples", "randomized_operation_samples",
+        "stimulus_count", "directed_stimuli", "randomized_stimuli")}
+    for key in ("assertion_failures", "execution_failures", "failure_records",
+                "operation_sampling", "solver_reachability"):
+        raw[key] = [value for c in coverages for value in c.get(key, [])]
+    raw["stimulus_ledger_enabled"] = True
+    raw["obligations"] = [
+        {"id": item["id"], "bins": [{"name": b["name"], "hits": hits[f'{item["id"]}.{b["name"]}']}
+                                   for b in item["bins"]]}
+        for item in plan.get("obligations", [])]
+    coverage_path = options["coverage_report_path"]
+    config_path = options["build_dir"] / "combined-coverage-plan.json"
+    _write_json(coverage_path, raw)
+    _write_json(config_path, plan)
+    coverage = evaluate_functional_coverage_report(coverage_path, config_path)
+    unavailable = any(r["status"] == "TOOL_UNAVAILABLE" for r in rows)
+    timeout = any(r["status"] == "TIMEOUT" for r in rows)
+    failures = [r for r in rows if r["status"] != "PASS" or r.get("tests") != 1]
+    status = ("TOOL_UNAVAILABLE" if unavailable else "TIMEOUT" if timeout else
+              "SIMULATION_FAILURE" if failures else "PASS")
+    if any(not c or set(c.get("missing_bins", [])) & {"runtime_report_missing", "invalid_runtime_report"}
+           for c in coverages):
+        coverage["missing_bins"].append("invalid_runtime_report")
+        coverage["status"] = "FAIL"
+    ledger_path = options["stimulus_ledger_report_path"]
+    _write_json(ledger_path, {"records": records})
+    ledger = _finalize_stimulus_ledger(ledger_path, status=status, seed=options["seed"],
+        top_module=options["top_module"], test_modules=modules)
+    result = dict(status=status, failure_class=failures[0].get("failure_class") if failures else None,
+                  tests=sum(r.get("tests", 0) for r in rows), failures=sum(r.get("failures", 0) for r in rows),
+                  seed=options["seed"], top_module=options["top_module"], test_modules=modules,
+                  cold_process_per_module=True, module_results=rows, functional_coverage=coverage,
+                  failure_evidence=raw["failure_records"], stimulus_ledger=ledger)
+    _write_json(options["report_path"], result)
+    return result
+
+
 def _worker(config: Mapping[str, Any]) -> dict[str, Any]:
     """Execute cocotb runner in the isolated worker process."""
 
@@ -269,6 +378,7 @@ def _worker(config: Mapping[str, Any]) -> dict[str, Any]:
     try:
         runner.build(
             sources=[Path(str(item)) for item in config["sources"]],
+            includes=[Path(str(item)) for item in config.get("include_dirs", [])],
             hdl_toplevel=top_module,
             build_dir=build_dir,
             always=True,
@@ -285,7 +395,9 @@ def _worker(config: Mapping[str, Any]) -> dict[str, Any]:
                 "4096",
                 "--unroll-stmts",
                 "500000",
-            ] + (["--public-flat-rw"] if config.get("public_signals") else []),
+            ] + (["--public-flat-rw"] if config.get("public_signals") else [])
+              + (["--language", config["hdl_language"]] if config.get("hdl_language") else [])
+              + (["--timescale-override", config["timescale_override"]] if config.get("timescale_override") else []),
         )
     except BaseException as exc:
         result = {
@@ -323,8 +435,9 @@ def _worker(config: Mapping[str, Any]) -> dict[str, Any]:
     try:
         tests, failures = get_results(results_xml)
         expected_count = 0
+        test_sources = {module: _test_module_source_path(tests_dir, module) for module in test_modules}
         for module in test_modules:
-            tree = ast.parse((tests_dir/(module + ".py")).read_text())
+            tree = ast.parse(test_sources[module].read_text())
             expected_count += sum(1 for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef)
                                   and any(isinstance(d, ast.Call) and isinstance(d.func, ast.Attribute)
                                           and d.func.attr == "test" for d in node.decorator_list))
@@ -362,24 +475,29 @@ def _worker(config: Mapping[str, Any]) -> dict[str, Any]:
         Path(str(coverage_report)) if coverage_report else None,
         Path(str(coverage_config)) if coverage_config else None,
     )
+    from multigent.verifier_tool.orchestration.execution_evidence import reconcile_xunit_failures
+    coverage = reconcile_xunit_failures(coverage, results_xml,
+        test_sources)
     simulation_pass = (
         "PASS"
         if tests >= max(1, expected_count) and failures == 0 and simulation_exception is None and xunit_complete(results_xml)
         else "SIMULATION_FAILURE"
     )
+    from multigent.verifier_tool.orchestration.acceptance import coverage_execution_blocked, coverage_review_state
     status = (
         "COVERAGE_FAILURE"
         if (
             simulation_pass == "PASS"
             and coverage_config
             and coverage_report
-            and (
-                coverage.get("status") != "PASS"
-                or float(coverage.get("coverage_percent", 0.0)) != 100.0
-            )
+            and coverage_execution_blocked(coverage)
         )
         else simulation_pass
     )
+    from multigent.verifier_tool.orchestration.failure_reporting import assess_execution
+    assessment = assess_execution(coverage.get("failure_records", []),
+                                  assertion_failures=coverage.get("assertion_failures", []),
+                                  tests=tests, failures=failures)
     result = {
         "stage": "cocotb_regression",
         "status": status,
@@ -402,6 +520,17 @@ def _worker(config: Mapping[str, Any]) -> dict[str, Any]:
             else f"{type(simulation_exception).__name__}: {simulation_exception}"
         ),
         "functional_coverage": coverage,
+        "coverage_review": coverage_review_state(coverage),
+        # Evidence kind is not blame: a failed comparison can expose either a
+        # bad checker or bad RTL. Keep UNKNOWN until independent diagnosis.
+        "failure_evidence": coverage.get("failure_records", []),
+        "execution_assessment": assessment,
+        "observed_failure_kind": (
+            "MIXED" if coverage.get("assertion_failures") and coverage.get("execution_failures")
+            else "ASSERTION" if coverage.get("assertion_failures")
+            else "STIMULUS_BLOCKED" if assessment["stimulus_blocked_tests"]
+            else "TEST_EXCEPTION" if coverage.get("failure_records") else None
+        ),
     }
     _write_json(result_path, result)
     return result
@@ -468,6 +597,7 @@ def evaluate_functional_coverage_report(
                 if required and count == 0:
                     missing.append(bin_id)
         assertion_failures = list(map(str, raw.get("assertion_failures", [])))
+        execution_failures = list(map(str, raw.get("execution_failures", [])))
         minimum_randomized = int(
             plan.get("requirements", {}).get("randomized_transactions_minimum", 0)
         )
@@ -483,7 +613,7 @@ def evaluate_functional_coverage_report(
                 f"runtime.randomized_transactions.minimum_{minimum_randomized}"
             )
         return {
-            "status": "PASS" if not missing and not assertion_failures else "FAIL",
+            "status": "PASS" if not missing and not assertion_failures and not execution_failures else "FAIL",
             "samples": int(raw.get("samples", 0)),
             "operation_samples": int(raw.get("operation_samples", 0)),
             "directed_operation_samples": int(
@@ -506,6 +636,7 @@ def evaluate_functional_coverage_report(
             "covered_bins": sorted(covered),
             "bin_hits": dict(sorted(bin_hits.items())),
             "assertion_failures": assertion_failures,
+            "execution_failures": execution_failures,
             "failure_records": list(raw.get("failure_records", [])),
             "last_observed_snapshot": dict(
                 raw.get("last_observed_snapshot", {})
@@ -513,6 +644,7 @@ def evaluate_functional_coverage_report(
                 else {}
             ),
             "operation_sampling": list(raw.get("operation_sampling", [])),
+            "solver_reachability": list(raw.get("solver_reachability", [])),
             "report_path": str(report_path),
         }
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:

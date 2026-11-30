@@ -14,6 +14,7 @@ import yaml
 
 from .interfaces import (
     ABI_CALL_CONSTRAINTS,
+    ABI_DELEGATED_COMPONENTS,
     ABI_REQUIRED_PARAMETERS,
     KNOWN_ABIS,
     KNOWN_COMPONENT_TYPES,
@@ -55,6 +56,7 @@ class ComponentSpec:
     requires_protocol_semantics: bool = False
     requires_protocol_event_relations: bool = False
     source: str = ""
+    dependency_callable: bool = False
 
     @property
     def module_name(self) -> str:
@@ -86,6 +88,7 @@ class ComponentSpec:
             "requires_protocol_semantics": self.requires_protocol_semantics,
             "requires_protocol_event_relations": self.requires_protocol_event_relations,
             "source": self.source,
+            "dependency_callable": self.dependency_callable,
         }
 
 
@@ -157,6 +160,7 @@ def _parse(raw: Mapping[str, Any], *, source: str, index: int) -> ComponentSpec:
             raw.get("requires_protocol_event_relations", False)
         ),
         source=source,
+        dependency_callable=bool(raw.get('dependency_callable', False)),
     )
 
 
@@ -232,6 +236,12 @@ def component_call_contract(component: str | ComponentSpec) -> dict[str, Any]:
     signature = inspect.signature(entrypoint)
     required = ABI_REQUIRED_PARAMETERS[spec.abi]
     arguments = ", ".join(f"{name}=<{name}>" for name in required)
+    if spec.abi == "role_bound_channel_sink_v1":
+        # The Python defaults are individually optional, but a collector with
+        # neither count nor until_last has no completion condition.
+        arguments += ", count=<positive_transfer_count>"
+    if spec.abi in {"public_port_trace_v1", "checked_ready_valid_job_v1"}:
+        arguments += ", timeout_cycles=<positive_cycle_budget>"
     if inspect.isclass(entrypoint):
         invocation = f"component = {spec.symbol_name}({arguments})"
     elif inspect.iscoroutinefunction(entrypoint):
@@ -246,14 +256,28 @@ def component_call_contract(component: str | ComponentSpec) -> dict[str, Any]:
         "operation_sampling_monitor_v1": (
             "sampling is invoked by the pipeline-owned operation monitor"
         ),
+        "append_kv_cache_v1": (
+            "state = component.empty()\n"
+            "next_state = component.step(state, <accepted_key>, <accepted_value>, "
+            "position=<accepted_position>)\n"
+            "expected_keys, expected_values = component.read_prefix(next_state)"
+        ),
     }.get(spec.abi)
     return {
         "schema_version": 1,
         "authority": "normative_verifier_tool_api_for_this_run",
         "execution_owner": spec.execution_owner,
+        "dependency_callable": spec.dependency_callable,
         "import": f"from {spec.module_name} import {spec.symbol_name}",
         "signature": f"{spec.symbol_name}{signature}",
+        "parameters": [
+            {"name": parameter.name, "kind": parameter.kind.name,
+             "required": parameter.default is inspect.Parameter.empty
+                         and parameter.kind not in {inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD}}
+            for parameter in signature.parameters.values()
+        ],
         "required_parameters": list(required),
+        "delegated_component_ids": list(ABI_DELEGATED_COMPONENTS.get(spec.abi, ())),
         "invocation_template": invocation,
         **(
             {"semantic_constraints": dict(ABI_CALL_CONSTRAINTS[spec.abi])}
@@ -265,6 +289,48 @@ def component_call_contract(component: str | ComponentSpec) -> dict[str, Any]:
             "Replace angle-bracket placeholders with frozen-contract bindings or "
             "real runtime observations; expected/fabricated traces are not evidence."
         ),
+        **({"request_count_contract": {
+            "keys": "request_counts uses read/write request totals, not channel names; omitted directions default to zero and at least one total must be positive.",
+            "example": "request_counts={'read': 3, 'write': 2}",
+            "pause_patterns": "read_address/write_address/write_data are optional request_pause_patterns keys only, not request_counts keys.",
+            "execution": "A constructed coroutine must be awaited or scheduled around real requests; an all-zero call raises rather than proving component reuse.",
+        }} if spec.abi == "axi4_protocol_responder_v1" else {}),
+        **({"result_contract": {
+            "epochs": "all observed reset assertion/release epochs; original input indices and detached cycle_trace/active_cycle_trace",
+            "unscoped_prefix": "startup observations before the first witnessed reset; not a fresh execution epoch",
+            "incomplete_reset_trace": "trailing reset without release; must not receive completed-job credit",
+            "scope": "one ordered observation clock; does not assert completion, compute a golden result or grant coverage",
+        }} if spec.abi == "reset_epoch_partition_v1" else {}),
+        **({"channel_contract": {
+            "direction": "input for source; output for sink, relative to the DUT",
+            "valid": "exact frozen public valid port",
+            "ready": "exact frozen public ready port, or None when the channel has no ready",
+            "fields": "mapping {logical_field_name: exact_public_signal_name}; not a list of signal names",
+            "beat_keys": "logical field names from that mapping",
+        }} if spec.abi in {"role_bound_channel_source_v1", "role_bound_channel_sink_v1"} else {}),
+        **({"coordination_contract": {
+            "source_return": "A source returns accepted request beats after accepting-edge and deassertion cleanup; this is not a promise that a response has not already occurred.",
+            "response_collection": "Start a response collector concurrently before presenting the corresponding request. Do not first await the source helper and only then start a collector: a legal zero-wait or same-cycle response may be lost.",
+            "evidence": "Use the source's actually accepted requests and the sink's actually collected responses; planned beats or responder scripts are not observed response evidence.",
+            "recovery": "After cancellation or error, satisfy the frozen public recovery/flush preconditions before starting a fresh job. Briefly driving idle is not proof that an older response or cross-clock abort has drained.",
+        }} if spec.abi in {"role_bound_channel_source_v1", "role_bound_channel_sink_v1"} else {}),
+        **({"batch_contract": {
+            "initialization": "The helper applies the frozen idle assignments at entry and uses a local completion count for this invocation.",
+            "prior_work": "It does not associate prior outstanding responses with a new batch or wait for a protocol-specific recovery automatically. The caller must satisfy the frozen public boundary/recovery conditions and account for earlier work separately.",
+        }} if spec.abi == "contract_event_source_v1" else {}),
+        **({"result_contract": {
+            "cycle_trace": "list of flat exact-public-signal-name to raw unsigned integer snapshots",
+            "sampling": "FallingEdge + settle + ReadOnly before next accepting rising edge",
+            "return_phase": "writable after all observations complete",
+            "stimulus_result": "awaited stimulus return value; no acceptance/trigger fields fabricated",
+            "caller_owns": ["running Clock", "reset", "residual checker", "coverage classifier"],
+        }} if spec.abi == "public_port_trace_v1" else {}),
+        **({"result_contract": {
+            "binding_results": "one result per exact binding key; nested cycle_trace and transaction_trace records",
+            "observation_clock": "each binding's contract-declared clock, not a shared cross-clock index",
+            "sampling": "pre-accepting rising edge on each receiving clock",
+            "return_phase": "writable after all observers complete",
+        }} if spec.abi == "contract_event_trace_v1" else {}),
     }
 
 

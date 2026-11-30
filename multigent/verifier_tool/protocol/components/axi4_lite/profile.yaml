@@ -1,0 +1,40 @@
+standard: AMBA AXI4-Lite
+specification: ARM IHI 0022
+channels:
+  write_address:
+    required_fields: [addr]
+    optional_fields: [prot, id]
+  write_data:
+    required_fields: [data, strb]
+    optional_fields: []
+  write_response:
+    required_fields: [resp]
+    optional_fields: [id]
+  read_address:
+    required_fields: [addr]
+    optional_fields: [prot, id]
+  read_data:
+    required_fields: [data, resp]
+    optional_fields: [id]
+channel_sets:
+  write: [write_address, write_data, write_response]
+  read: [read_address, read_data]
+rules:
+  - standard_signal_widths
+  - valid_low_during_reset
+  - write_response_after_address_and_data
+  - read_response_after_address
+  - write_address_and_data_are_independent
+  - legal_lite_response_encoding
+  - data_width_is_32_or_64
+  - strobe_width_matches_data_bytes
+  - optional_id_return_and_in_order_completion
+coverage:
+  - handshake_states
+  - stall_stability
+  - handshake_arrival_order
+  - axi_lite_write_channel_order
+  - axi_lite_write_strobe
+  - axi_lite_response_code
+  - axi_lite_read_write_concurrency
+  - axi_lite_outstanding_depth

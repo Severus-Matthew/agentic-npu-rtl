@@ -1,0 +1,9 @@
+api: cocotb.triggers.RisingEdge
+source_match: validation
+detail_pattern: 'Ready/valid handshake output is read after RisingEdge, too late to decide whether that edge transferred;'
+source_designs: [aes_control_flat, aes_manual_automatic_control, csrng_cmd_flat, csrng_command_lifecycle, eltwise_layer, banked_bf16_elementwise, entropy_main_flat, entropy_health_conditioning_control, obi_atop_flat, obi_atomic_memory_resolver, reduction_layer, replicated_u16_reduction]
+symptom: Transfer accounting uses handshake values read after the accepting edge.
+applies_when: The validator ties the late read to VALID, READY, or a transferred field on a ready/valid channel.
+confirm: Check which edge accepts the transfer and whether the producer may change VALID, READY, or payload as a consequence of that edge.
+repair: Drive on the declared writable setup phase. After setup settles and before the accepting edge, snapshot VALID, READY and the transferred payload and qualifiers together. Cross the accepting edge and account for the transfer from that snapshot. Exercise a transfer whose VALID, READY, or payload changes immediately after acceptance.
+limit: A settled post-edge sample is appropriate for newly registered state. It cannot recover the values presented at the edge.

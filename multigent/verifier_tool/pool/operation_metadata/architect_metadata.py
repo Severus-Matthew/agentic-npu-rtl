@@ -18,6 +18,11 @@ from typing import Any, Callable, Mapping
 
 import yaml
 
+from multigent.verifier_tool.operation._shared.attention_profiles import (
+    PROFILES as ATTENTION_PROFILES,
+    profile_module as attention_profile,
+)
+
 from multigent.verifier_tool.pool.diagnostics import (
     ARCHITECT_BLOCKING_REASON_CODES,
     DOMAINS,
@@ -210,8 +215,6 @@ def _binding(
     }
 
 
-
-
 def _channel_count_error(
     obj: Mapping[str, Any],
     direction: str,
@@ -254,7 +257,9 @@ def _channel_count_error(
     )
 
 
-def _bind_lifecycle_metadata(interface: Mapping[str, Any]) -> dict[str, Any]:
+def _bind_lifecycle_metadata(
+    interface: Mapping[str, Any], *, streaming: bool = False,
+) -> dict[str, Any]:
     """Compile only exact role/class bindings; do not interpret signal spelling."""
 
     signals = [
@@ -338,8 +343,8 @@ def _bind_lifecycle_metadata(interface: Mapping[str, Any]) -> dict[str, Any]:
     }
     return {
         "job_accept_channels": command_channels,
-        "job_key": ["reset_epoch", "accepted_command_sequence"],
-        "configuration_snapshot": "accepted_command_event",
+        "job_key": ["reset_epoch", "checked_job_sequence" if streaming else "accepted_command_sequence"],
+        "configuration_snapshot": "none" if streaming else "accepted_command_event",
         "result_retirement": "all_declared_output_elements_accepted",
         "reset_disposition": "new_epoch_pending_work_requires_explicit_abort",
         "status_bindings": status,
@@ -838,9 +843,11 @@ def _compile_operation(
     lifecycle: dict[str, Any] | None = None
     shell_lifecycle: dict[str, Any] | None = None
     lifecycle_state = "failed"
+    policy = operation.get("lifecycle_policy")
+    streaming = isinstance(policy, Mapping) and policy.get("job_acceptance") == "stream_transfers"
     try:
         bound_lifecycle = _later_stage(
-            diagnostics, lambda: _bind_lifecycle_metadata(interface), default=_SKIPPED
+            diagnostics, lambda: _bind_lifecycle_metadata(interface, streaming=streaming), default=_SKIPPED
         )
     except ArchitectMetadataError as exc:
         record(exc)
@@ -1079,7 +1086,13 @@ def build_architect_operation_metadata(
         "schema_version": 2,
         "operations": compiled,
         "unrepresentable_operations": unrepresentable,
+        "output_comparison_policy": _output_comparison_policy(architecture),
     }
+
+
+def _output_comparison_policy(architecture: Mapping[str, Any]) -> dict:
+    from multigent.verifier_tool.operation.assertion.comparison import compile_output_comparison_policy
+    return compile_output_comparison_policy(architecture)
 
 
 def _diagnostic_message(diagnostic: Mapping[str, Any]) -> str:
@@ -1296,100 +1309,21 @@ def validate_architect_operation_metadata(metadata: Mapping[str, Any]) -> None:
         raise ArchitectMetadataError(
             str(exc), reason_code="invalid_arithmetic_declaration"
         ) from exc
+    from ...operation.components.matmul.contract import RESOLVED_FIELDS as MATMUL_FIELDS
+
     if arithmetic.get("classifier_profile") == "integer_matrix_multiply":
-        exact_fields = {
-            "accumulator_data_type",
-            "product_data_type",
-            "accumulator_initialization",
-            "reduction_order",
-            "reduction_conversion",
-            "bias_conversion",
-            "result_data_type",
-            "stage_order",
-            "resolved_stage_order",
-            "support_status",
-        }
-        absent = sorted(exact_fields - set(arithmetic))
+        absent = sorted(MATMUL_FIELDS - set(arithmetic))
         if absent:
             raise ArchitectMetadataError(
                 f"integer_matrix_multiply arithmetic metadata is missing {absent}",
                 reason_code="invalid_arithmetic_declaration",
             )
-    if arithmetic.get("classifier_profile") == "integer_qk_score":
-        exact_fields = {
-            "score_product_data_type",
-            "score_accumulator_data_type",
-            "score_accumulator_type",
-            "score_reduction_dimensions",
-            "score_reduction_order",
-            "score_reduction_conversion",
-            "result_data_type",
-            "stage_order",
-            "support_status",
-        }
-        absent = sorted(exact_fields - set(arithmetic))
+    profile = arithmetic["classifier_profile"]
+    if profile in ATTENTION_PROFILES:
+        required = attention_profile(profile, "contract").RESOLVED_FIELDS
+        absent = sorted(required - set(arithmetic))
         if absent:
             raise ArchitectMetadataError(
-                f"integer_qk_score arithmetic metadata is missing {absent}",
-                reason_code="invalid_arithmetic_declaration",
-            )
-    if arithmetic.get("classifier_profile") == "fixed_point_attention_scale":
-        exact_fields = {
-            "head_dimension",
-            "head_dimension_value",
-            "coefficient_derivation",
-            "scale_multiplier",
-            "scale_shift",
-            "rounding",
-            "product_data_type",
-            "result_data_type",
-            "stage_order",
-            "support_status",
-        }
-        absent = sorted(exact_fields - set(arithmetic))
-        if absent:
-            raise ArchitectMetadataError(
-                f"fixed_point_attention_scale arithmetic metadata is missing {absent}",
-                reason_code="invalid_arithmetic_declaration",
-            )
-    if arithmetic.get("classifier_profile") == "binary_attention_mask":
-        exact_fields = {
-            "mask_mode",
-            "result_data_type",
-            "stage_order",
-            "support_status",
-        }
-        absent = sorted(exact_fields - set(arithmetic))
-        if absent:
-            raise ArchitectMetadataError(
-                f"binary_attention_mask arithmetic metadata is missing {absent}",
-                reason_code="invalid_arithmetic_declaration",
-            )
-    if arithmetic.get("classifier_profile") == "integer_sparse_attention":
-        exact_fields = {
-            "score_product_data_type",
-            "score_accumulator_data_type",
-            "score_accumulator_type",
-            "score_reduction_dimensions",
-            "score_reduction_order",
-            "score_reduction_conversion",
-            "scaling",
-            "mask_mode",
-            "normalization",
-            "output_product_data_type",
-            "output_accumulator_data_type",
-            "output_accumulator_type",
-            "output_reduction_dimensions",
-            "output_reduction_order",
-            "output_reduction_conversion",
-            "result_data_type",
-            "stage_order",
-            "composition",
-            "support_status",
-        }
-        absent = sorted(exact_fields - set(arithmetic))
-        if absent:
-            raise ArchitectMetadataError(
-                f"integer_sparse_attention arithmetic metadata is missing {absent}",
+                f"{profile} arithmetic metadata is missing {absent}",
                 reason_code="invalid_arithmetic_declaration",
             )

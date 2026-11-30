@@ -1,5 +1,11 @@
 # Stimulus — Protocol Domain
 
+For a role-bound ready/valid interface, start with
+`drive_protocol_transfers` and `collect_protocol_transfers`. Use the AXI
+or custom MMIO component for its wire-level transactions. Choose the shared
+memory adapter only when the job needs tensor-to-address and tensor-to-bus
+conversion.
+
 This is the `protocol` leg of the three-domain stimulus taxonomy described in
 [`../README.md`](../README.md) and [`../../README.md`](../../README.md). It
 covers channel/handshake/bus-level traffic: generic role-bound ready/valid
@@ -16,14 +22,14 @@ documenting it is mostly the task of keeping them apart:
 | File/folder | Touches `dut`? | Kind |
 |---|---|---|
 | `stimulus_generator.py` | No | Builds a declarative scenario/plan data structure from a frozen interface contract. Pure Python, no `cocotb` import. |
-| `cocotb.py` | Yes | Generic, protocol-agnostic cocotb primitives that toggle exact bound signals on an actual `dut` handle. |
+| `../components/ready_valid/driver.py` | Yes | Generic, protocol-agnostic cocotb primitives that toggle exact bound signals on an actual `dut` handle. |
 | `memory/` | No | The **memory** layer of the memory/adapter/driver split: a thin re-export of the `cocotbext-axi` dependency's plain `Memory` class — raw byte-addressable storage, nothing else. |
-| `adapter/` | No | The **adapter** layer: `OperationMemoryAdapter` — operation-contract-aware address windows and canonical-value word packing/unpacking, built on `memory/`. No `cocotb` import — pure, synchronous Python, shared by every driver below. |
-| `drivers/` | Yes | The **driver** layer: `axi_lite.py` (AXI4-Lite memory subordinate), `axi4_outstanding.py` (full AXI4, multi-outstanding, out-of-order operation jobs plus an operation-independent bounded protocol responder), `custom_mmio.py` (LLM-declared memory-like custom protocol, both directions, reusing the shared completion scheduler unmodified), and `axi_lite_control.py` (non-destructive register probes on an AXI4-Lite *control* subordinate) — built on `cocotbext-axi`'s primitives and consuming `adapter/` only when logical data objects are actually present. Shared helpers: `_bus_binding.py`, `_completion_scheduler.py`. |
+| [Operation memory adapter](../_shared/operation_memory_adapter.py) | No | Maps operation objects to address windows and packs or unpacks their values on bus lanes. |
+| [Protocol components](../components/) | Yes | AXI4, AXI4-Lite, and Custom MMIO drivers handle their wire-level requests and responses. The `drivers/` package preserves existing imports. |
 
 `build_protocol_stimulus_plan` never touches a `dut`; `drive_protocol_transfers`,
 `drive_protocol_event_transactions`, and `collect_protocol_transfers` never look at a feature catalog or a YAML
-file. Nothing in `stimulus_generator.py` calls anything in `cocotb.py`, and
+file. Nothing in `stimulus_generator.py` calls anything in `../components/ready_valid/driver.py`, and
 `../../orchestration/campaign.py` (the one thing that actually runs a
 simulation) does not call `build_protocol_stimulus_plan` at all — see the
 note at the end of the `stimulus_generator.py` section below.
@@ -69,7 +75,7 @@ it returns booleans (`unaligned_write`, `unaligned_read`, `sparse_strobe`,
 `response_stall_lengths` mapping (`write_response` / `read_data` → the subset of
 `(1, 8)` cycles whose `one_cycle_stall` / `long_stall` bin is required on that
 control-bus response channel).
-`drivers/axi_lite_control.py` executes them through the existing AXI4-Lite
+`../components/axi4_lite/control_probes.py` executes them through the existing AXI4-Lite
 master after job completion; each requested response stall holds the master's
 B or R sink not-ready, issues a pointer-register write (WSTRB=0) or read, waits
 for the response VALID, holds that many further cycles, then releases READY. Its pointer-register probe is non-destructive:
@@ -82,15 +88,15 @@ that arbitrary unmapped addresses are safe.
 
 - `__init__.py` — re-exports the public names below.
 - `stimulus_generator.py` — declarative scenario planning.
-- `cocotb.py` — generic role-bound cocotb drivers/collectors.
+- `../components/ready_valid/driver.py` — generic role-bound cocotb drivers/collectors.
 - `memory/` — thin re-export of `cocotbext.axi.memory.Memory`.
 - `adapter/operation_memory_adapter.py` — `OperationMemoryAdapter`, `build_address_windows`, `find_window_mapping`, `pack_words`/`unpack_words`.
-- `drivers/axi_lite.py` — the AXI4-Lite memory-subordinate model.
-- `drivers/axi4_outstanding.py` — the full-AXI4 out-of-order memory-subordinate model (also serves one single-capability read-only or write-only manager port, see below).
-- `drivers/custom_mmio.py` — the LLM-declared custom memory-like protocol driver, both directions.
-- `drivers/axi_lite_control.py` — `drive_axi_lite_control_probes`, non-destructive AXI4-Lite control-bus probes (see the `resolved_control_plane_probe_plan` paragraph above); not re-exported from `drivers/__init__.py`.
-- `drivers/_bus_binding.py` — shared `cocotbext-axi` `Bus` construction (`bind_signal_bus`, `bind_channel_bus`), used by the AXI drivers and custom_mmio.
-- `drivers/_completion_scheduler.py` — the protocol-neutral `RandomCompletionScheduler`.
+- `../components/axi4_lite/driver.py` — the AXI4-Lite memory-subordinate model.
+- `../components/axi4/driver.py` — the full-AXI4 out-of-order memory-subordinate model (also serves one single-capability read-only or write-only manager port, see below).
+- `../components/custom_mmio/driver.py` — the LLM-declared custom memory-like protocol driver, both directions.
+- `../components/axi4_lite/control_probes.py` — `drive_axi_lite_control_probes`, non-destructive AXI4-Lite control-bus probes (see the `resolved_control_plane_probe_plan` paragraph above); not re-exported from `drivers/__init__.py`.
+- `../_shared/bus_binding.py` — shared `cocotbext-axi` `Bus` construction (`bind_signal_bus`, `bind_channel_bus`), used by the AXI drivers and custom_mmio.
+- `../_shared/completion_scheduler.py` — the protocol-neutral `RandomCompletionScheduler`.
 
 ## `__init__.py`
 
@@ -99,7 +105,7 @@ Re-exports `ProtocolStimulusGenerationError`, `build_protocol_stimulus_plan`,
 `ProtocolDriveError`, `collect_protocol_field_values`,
 `collect_protocol_transfers`, `drive_protocol_field_values`,
 `drive_protocol_reset`, `drive_protocol_transfers`,
-`drive_protocol_event_transactions` (from `cocotb.py`); and
+`drive_protocol_event_transactions` (from `../components/ready_valid/driver.py`); and
 `AxiLiteMemoryDriveError`, `default_axi_lite_memory_bases`,
 `execute_axi_lite_memory_job`, the full-AXI4/custom-MMIO driver symbols
 (`Axi4OutstandingDriveError`, `CustomMmioDriveError`, `execute_axi4_memory_job`,
@@ -111,9 +117,9 @@ and `Memory`. `multigent/verifier_tool/__init__.py`
 re-exports the supported public surface. Public callers should import from
 `multigent.verifier_tool`; the exceptions inside this codebase are
 `../../orchestration/campaign.py` and `lifecycle/stimulus/cocotb.py`, which import straight
-from `multigent.verifier_tool.protocol.stimulus` (and, for `axi_lite.py`,
+from `multigent.verifier_tool.protocol.stimulus` (and, for the AXI4-Lite driver,
 `multigent.verifier_tool.lifecycle.stimulus` imports `drive_accepted_command`
-from lifecycle *into* `axi_lite.py` — a rare case of `protocol/` depending on
+from lifecycle *into* the AXI4-Lite driver — a rare case of `protocol/` depending on
 `lifecycle/` within this same `stimulus` package, needed because driving an
 AXI4-Lite job-accept command is a lifecycle-owned action even though it has to
 run concurrently with protocol-owned bus traffic).
@@ -182,14 +188,12 @@ the exact profile and transaction arguments for
 Verifier-authored `llm_extension` test code is meant to read scenarios and
 exact channel bindings out of it. **`../../orchestration/campaign.py` does not call this
 function at all** — the automatic code-owned campaign drives every operand and
-command channel procedurally, using only the raw primitives in `cocotb.py`
+command channel procedurally, using only the raw primitives in `../components/ready_valid/driver.py`
 below plus its own inline channel-shape construction
 (`campaign.py::_channel`), never by replaying entries from this plan's
 `groups[*]["scenarios"]`. The rich scenario catalog built here therefore exists
 for the generated TB's Verifier-authored extension code and for direct
-inspection/testing, not for the immutable campaign. Also called directly by
-`multigent/verifier_tool/tool_regression/integration/test_standard_axi_protocols.py` and
-`multigent/verifier_tool/tool_regression/unit/test_feature_plans.py`.
+inspection, not for the immutable campaign.
 
 Runtime evidence is intentionally not inferred from the driver's returned input
 beats. `protocol/evidence.py::capture_protocol_event_trace` starts a concurrent
@@ -221,7 +225,7 @@ is no golden model at the protocol layer — correctness here is "legal
 per the standard," not "produces a specific value").
 
 **Who calls it.** No non-test caller exists in this repository outside the
-re-export chain. Used directly by `multigent/verifier_tool/tool_regression/integration/test_standard_axi_protocols.py`.
+re-export chain.
 It is not embedded into the generated TB block (`orchestration/instrumentation.py`
 does not import it) and `../../orchestration/campaign.py` does not call it either — the
 campaign's own randomized coverage comes from
@@ -282,9 +286,9 @@ live, but nothing outside this file calls them directly.
   declared channels — the two constructors exist for different callers
   (interface-wide scenario catalog vs. one operation's binding at simulation
   time) and are not meant to be unified, but both must keep producing a shape
-  `cocotb.py`'s primitives accept (see below).
+  `../components/ready_valid/driver.py`'s primitives accept (see below).
 
-## `cocotb.py` — generic role-bound execution primitives
+## `../components/ready_valid/driver.py` — generic role-bound execution primitives
 
 Module docstring: "The primitives deliberately know only the machine-readable
 binding. Protocol groups decide which side the testbench owns;
@@ -294,13 +298,13 @@ takes a `channel: Mapping[str, Any]` argument shaped
 signal_name|None|"", "fields": {field_name: signal_name}, "name"?: str}`. This
 exact shape recurs, independently constructed, in at least four places in this
 domain: `_common_channel_scenarios`/`_generic_ready_valid_group` above,
-`../../orchestration/campaign.py::_channel`, and `lifecycle/stimulus/cocotb.py::_command_channel`
+`../../orchestration/campaign.py::_channel`, and `lifecycle/components/command/driver.py::_command_channel`
 — there is no shared constructor function, only a shared informal contract.
 
 `class ProtocolDriveError(AssertionError)` — the base drive-time error for
 this module. `lifecycle/stimulus/cocotb.py`'s `LifecycleDriveError` subclasses
-it directly. `axi_lite.py`'s `AxiLiteMemoryDriveError` plays an equivalent
-role for AXI4-Lite memory jobs but does **not** subclass it — see `axi_lite.py`
+it directly. the AXI4-Lite driver's `AxiLiteMemoryDriveError` plays an equivalent
+role for AXI4-Lite memory jobs but does **not** subclass it — see the AXI4-Lite driver
 below — it subclasses `AssertionError` directly instead, so `except
 ProtocolDriveError` will not catch an `AxiLiteMemoryDriveError`.
 
@@ -327,12 +331,10 @@ to a reset-abort phase (`_abort_operation_at_phase`), the delayed/early-phase
 input drives in the input-stall probe (`_run_case_with_input_stall`,
 `_drive_binding_after_edges`), and the input drives in the command-stall probe
 (`_probe_command_stall`) — and indirectly through
-`lifecycle/stimulus/cocotb.py::drive_accepted_command` (command channels,
+`lifecycle/components/command/driver.py::drive_accepted_command` (command channels,
 including every AXI4-Lite job's command, are just another
 `drive_protocol_transfers` call with a one-beat payload). Embedded in the
-generated TB aliased `_contract_drive_protocol_transfers`. Directly
-unit-tested (via monkeypatch, no simulator) in
-`multigent/verifier_tool/tool_regression/integration/test_standard_axi_protocols.py`.
+generated TB aliased `_contract_drive_protocol_transfers`.
 
 ### `drive_protocol_field_values(dut, clock_name, channel, field, values, *, timeout_cycles=4096, settle_timer_ps=1) -> list[int]`
 
@@ -341,10 +343,7 @@ one-field beat, delegates entirely to `drive_protocol_transfers`, and unpacks
 the one named field back out of each accepted beat.
 
 **Who calls it.** Embedded in the generated TB aliased
-`_contract_drive_protocol_field_values`; not called anywhere else in this
-repository outside tests. `multigent/verifier_tool/tool_regression/integration/test_standard_axi_protocols.py::test_logical_field_transfer_wrappers_own_beat_packing_and_unpacking`
-verifies the pack/unpack behavior by monkeypatching `drive_protocol_transfers`
-itself, without cocotb or a simulator.
+`_contract_drive_protocol_field_values`.
 
 ### `collect_protocol_transfers(dut, clock_name, channel, *, count=None, until_last=False, ready_pattern=(1,), initial_valid_stall_cycles=None, timeout_cycles=4096, settle_timer_ps=1) -> list[dict[str, int]]`
 
@@ -367,8 +366,6 @@ equivalent collector in the input-stall variant
 (`_probe_command_stall`'s own prefix collector, plus the final-beat collector
 inside its private helper `_collect_after_edges`). Embedded in the generated
 TB aliased `_contract_collect_protocol_transfers`.
-Directly unit-tested (via monkeypatch) in
-`multigent/verifier_tool/tool_regression/integration/test_standard_axi_protocols.py`.
 
 ### `collect_protocol_field_values(dut, clock_name, channel, field, *, count=None, until_last=False, ready_pattern=(1,), initial_valid_stall_cycles=None, timeout_cycles=4096, settle_timer_ps=1) -> list[int]`
 
@@ -376,9 +373,7 @@ The sink-side mirror of `drive_protocol_field_values`: delegates to
 `collect_protocol_transfers` and unpacks one named field.
 
 **Who calls it.** Embedded in the generated TB aliased
-`_contract_collect_protocol_field_values`; otherwise only exercised by
-`multigent/verifier_tool/tool_regression/integration/test_standard_axi_protocols.py` (monkeypatched, no
-simulator).
+`_contract_collect_protocol_field_values`.
 
 ### `drive_protocol_reset(dut, clock_name, reset_name, active_value, *, asserted_cycles=2) -> None`
 
@@ -404,7 +399,7 @@ control and the cocotbext AXI4-Lite master need several sampled edges after
 reset release before the first register write). Embedded in the generated TB
 aliased `_contract_drive_protocol_reset`.
 
-## `drivers/axi_lite.py` — a full AXI4-Lite memory-subordinate model
+## `../components/axi4_lite/driver.py` — a full AXI4-Lite memory-subordinate model
 
 Module docstring: "Executable AXI4-Lite memory-subordinate model for
 code-owned operations." This file **behaves like a piece of hardware** (an
@@ -476,7 +471,7 @@ canonical input stimulus, then branches on whether `ready_modes` is trivial:
 
 - **Default (`_serve_via_cocotbext_axi`)** — composes `cocotbext-axi`'s own
   `AxiLiteSlaveWrite`/`AxiLiteSlaveRead` (bound via `_bus_binding.bind_channel_bus`,
-  the same helper `axi4_outstanding.py` uses) with `_FaultInjectingTarget`, a
+  the same helper the AXI4 driver uses) with `_FaultInjectingTarget`, a
   thin wrapper around the adapter that (a) enforces full-width writes, (b)
   raises on the `read_error_at`/`write_error_at`-th call so the library's own
   try/except-driven RRESP/BRESP construction produces SLVERR without any
@@ -514,14 +509,14 @@ address-variant/error-injection probe inside
 AXI4-Lite equivalent of the plain ready/valid path's
 `run_code_owned_operation_case`. Not embedded in the generated TB block
 (`orchestration/instrumentation.py` does not import anything from
-`axi_lite.py`) — AXI4-Lite memory jobs are only ever exercised through the
+the AXI4-Lite driver) — AXI4-Lite memory jobs are only ever exercised through the
 automatic campaign, never directly by Verifier-authored `llm_extension` code.
 
 ### Private helpers worth knowing about
 
 - `_handle(dut, name)` — signal-handle getter with a clear
   `AxiLiteMemoryDriveError` on a missing pin. Independently duplicated (not
-  shared) from `cocotb.py`'s own private `_handle`.
+  shared) from `../components/ready_valid/driver.py`'s own private `_handle`.
 - `_elements(binding, dimensions)` — computes element count from bound
   dimensions; a third independent implementation of the same idea as
   `../../orchestration/campaign.py::_expected_elements` and
@@ -540,12 +535,12 @@ automatic campaign, never directly by Verifier-authored `llm_extension` code.
 
 ## `memory/` and `adapter/` — the reusable, protocol-agnostic layers
 
-Added alongside `axi4_outstanding.py` when the `cocotbext-axi` dependency was
+Added alongside the AXI4 driver when the `cocotbext-axi` dependency was
 introduced specifically to give full-AXI4 driving a real out-of-order
 completion mechanism, and later split into two packages (`memory/`
-vs. `adapter/`) once `axi_lite.py`'s default path also started composing
+vs. `adapter/`) once the AXI4-Lite driver's default path also started composing
 `cocotbext-axi` and needed the exact same address-window logic
-`axi4_outstanding.py` had been keeping private to itself.
+the AXI4 driver had been keeping private to itself.
 
 - **`memory/`** — a thin re-export of `cocotbext.axi.memory.Memory`. Nothing
   else: no operation awareness, no canonical values, no windows. If this
@@ -564,27 +559,27 @@ vs. `adapter/`) once `axi_lite.py`'s default path also started composing
     object back out **in correct logical (address) order**, never wire
     arrival order (a genuinely concurrent driver's write bursts need not
     complete in the order they were issued); `.mapping_for_input_address(addr)`/
-    `.mapping_for_output_address(addr)` are what `axi4_outstanding.py` uses
+    `.mapping_for_output_address(addr)` are what the AXI4 driver uses
     to resolve an accepted AR/AW address to its bound object's
     `memory_mapping` — this exact pair of methods used to be
-    `axi4_outstanding.py`'s own private `_find_window`/`_memory_windows`;
+    the AXI4 driver's own private `_find_window`/`_memory_windows`;
     moving them here is what makes them available, unchanged, to
-    `custom_mmio.py` (below) instead of growing a third copy — proven, not
-    just intended: `custom_mmio.py`'s read driver reuses both this adapter
-    and the shared `drivers/_completion_scheduler.py` implementation with
+    the Custom MMIO driver (below) instead of growing a third copy — proven, not
+    just intended: the Custom MMIO driver's read driver reuses both this adapter
+    and the shared `../_shared/completion_scheduler.py` implementation with
     zero modifications.
   - `build_address_windows`/`find_window_mapping` — the free functions
     `OperationMemoryAdapter` calls internally; also directly usable by a
     driver that does not want the full adapter object.
   - `pack_words`/`unpack_words` — the same word-packing semantics as
     `pool/operation_metadata/protocol.py`'s private `_decode_words`, promoted
-    to one shared, public implementation `axi_lite.py` now also imports
+    to one shared, public implementation the AXI4-Lite driver now also imports
     rather than keeping its own copy.
 
 No `cocotb` import anywhere in either package — every function is
 synchronous and testable without a simulator.
 
-## `drivers/axi4_outstanding.py` — full-AXI4, multi-outstanding, out-of-order drive
+## `../components/axi4/driver.py` — full-AXI4, multi-outstanding, out-of-order drive
 
 Two public entrypoints intentionally share the same compiled group binding and
 completion scheduler:
@@ -601,14 +596,12 @@ completion scheduler:
   `request_counts={"read": N, "write": M}` is required, so generated call
   contracts cannot accidentally omit the responder's termination bound.
 
-The second entrypoint is what a custom-to-AXI bridge extension reuses. It does
-not invent operation metadata merely to make a memory model run. Its real-
-simulator qualification is
-`tool_regression/rtl/test_axi4_protocol_responder.py`.
+Custom-to-AXI bridge extensions can use the second entrypoint with their bound
+protocol group and response policies.
 
 Module docstring explains the scope in detail; summary: this is the
 **driver** layer of the memory/adapter/driver split (`../../pool/operation_metadata/README.md`'s
-custom_mmio section), for full AXI4 specifically. Unlike `axi_lite.py`'s
+custom_mmio section), for full AXI4 specifically. Unlike the AXI4-Lite driver's
 default path, it is built on `cocotbext-axi`'s **low-level** channel
 primitives (`AxiAWSink`/`AxiWSink`/`AxiBSource`/`AxiARSink`/`AxiRSource` from
 `cocotbext.axi.axi_channels`), not that library's own `AxiSlave`/`AxiRam`
@@ -617,7 +610,7 @@ starting the next (legal AXI4, but strictly in issue order despite carrying
 an ID), which would defeat the entire point of this module.
 
 - `_bind_channel_bus` — re-exported from the shared `_bus_binding.bind_channel_bus`
-  (used by `axi_lite.py` too): wraps one compiled channel's exact
+  (used by the AXI4-Lite driver too): wraps one compiled channel's exact
   `field -> signal name` mapping as a `cocotb_bus.bus.Bus` with `name=None`,
   so cocotbext-axi's channel classes bind to this tool's actual contract
   signal names, never an assumed AXI naming convention.
@@ -627,18 +620,13 @@ an ID), which would defeat the entire point of this module.
   observes the raw two-bit RTL signal, extracts `logical_bit`, and enforces all
   `reserved_zero_bits`; memory serving itself does not depend on LOCK.
 - `RandomCompletionScheduler` — owned by the protocol-neutral
-  `drivers/_completion_scheduler.py` module and re-exported here for
+  `../_shared/completion_scheduler.py` module and re-exported here for
   compatibility. `await schedule(id,
   action)` runs `action()` once every earlier same-`id` `schedule()` call has
   finished and a seeded-random extra delay (in clock edges) has elapsed.
   Same-id calls are strictly FIFO; different ids race, seeded by
-  `random.Random(seed)` for reproducibility. This is the actual mechanism
-  proven against real RTL by
-  `multigent/verifier_tool/tool_regression/rtl/test_axi4_outstanding_drive.py` (seed `6` makes a request
-  issued *second* complete *first*, deterministically).
-  `response_order_preserved_per_id` is therefore an AXI4 driver invariant,
-  not a passive DUT assertion. A unit test proves a later same-ID completion
-  waits for the earlier one while different IDs remain independent.
+  `random.Random(seed)` for reproducibility. The scheduler preserves issue order
+  within each ID and allows independent IDs to complete in a different order.
 - `execute_axi4_memory_job(dut, clock_name, group, operation, case, bases, *, seed=None, max_extra_cycles=4, read_error_at=None, write_error_at=None, abort_signal_name=None, reset_signal_name=None, reset_active_value=0, stop_after=None, first_transfer_simultaneous=False, initial_sink_stall_cycles=0, initial_sink_stall_cycles_by_kind=None, write_address_one_cycle_probe=False, timeout_cycles=262_144, progress_state=None) -> list[dict[str, int]]`
   — the group may be a single-capability manager port: the call derives
   `needs_read = bool(operation["inputs"])` / `needs_write =
@@ -706,26 +694,15 @@ releases READY after exactly one sampled stalled cycle; it is exclusive with
   out-of-order-completion case when the operation has two or more inputs;
   `read_page_edge` / `write_page_edge` base variants; an illegal command
   followed by the error pulse; and injected read and write response errors.
-  These are **observed** coverage hits, not mere planned scenarios. For a
+  Coverage is sampled from accepted handshakes. For a
   register-started (`control_plane_sequence`) operation the dispatch is
   instead `_run_axi4_control_plane_operation_campaign`, which runs the
   transport variants described near the top of this file plus observed
   phase-specific reset-abort and clean-recovery probes. It does not invent
   illegal-command or error-injection behavior that its frozen lifecycle policy
   and control-plane sequence do not declare.
-  Real-RTL fault/fix pair tests for AXI4 read and write features are
-  `multigent/verifier_tool/tool_regression/rtl/test_axi4_read_rtl_feature_matrix.py` and
-  `test_axi4_write_rtl_feature_matrix.py`. Earlier per-run coverage figures
-  that this section used to quote (e.g. an 85/104-bin single-beat probe, a
-  86/86 "truthful capability" contract, and several bin families listed as
-  qualified) were removed because they were not re-derived and are **not**
-  treated as qualification: under the current policy
-  a strict pass needs a frozen-contract/generated-TB mutant that fails for the
-  intended reason plus corrected RTL passing every required bin, and rows are
-  marked one at a time. Current status lives in the executable
-  [`../../tool_regression/qualification/ledger.json`](../../tool_regression/qualification/ledger.json).
 
-## `drivers/custom_mmio.py` — an LLM-declared custom memory-like protocol, both directions
+## `../components/custom_mmio/driver.py` — an LLM-declared custom memory-like protocol, both directions
 
 The **driver** layer for the `custom_mmio` protocol profile
 (`../../pool/operation_metadata/README.md`'s custom_mmio section): a closed,
@@ -760,7 +737,7 @@ field set.
   one, with `last` set on the final beat); unbound, every read is a single
   beat — this is the same generic "length" semantic class already used
   elsewhere, no new taxonomy needed. Progress is tracked from direct wire
-  observation, the same discipline `axi4_outstanding.py` uses and for the
+  observation, the same discipline the AXI4 driver uses and for the
   same reason (`DataSource.send()` only enqueues).
 - `execute_custom_mmio_write_job(dut, clock_name, group, operation, memory, *, seed=None, max_extra_cycles=4, write_error_at=None, timeout_cycles=262_144) -> list[dict[str, int]]`
   — `group` must cover the operation's *outputs*; `memory` is a caller-supplied
@@ -776,7 +753,7 @@ field set.
   outright when there is no response channel to signal an error on. Returns
   accepted beats in **wire acceptance order** — a caller driving concurrently
   writing groups should read back through `OperationMemoryAdapter.read_output_values`
-  instead for a logical-order guarantee, exactly like `axi4_outstanding.py`'s
+  instead for a logical-order guarantee, exactly like the AXI4 driver's
   own docstring warns.
 - **Campaign wiring**: `../../orchestration/campaign.py::run_code_owned_custom_mmio_operation_case`
   resolves the read group from the operation's inputs and the write group
@@ -789,13 +766,6 @@ field set.
   exactly (same reset-between-cases loop, same explicit seed-`6`
   out-of-order-completion close when the operation has 2+ inputs), since both
   protocols share the same underlying `RandomCompletionScheduler`.
-- Proven against real Verilator simulation:
-  `multigent/verifier_tool/tool_regression/rtl/test_custom_mmio_burst_and_write.py` (read burst via `len`,
-  two outstanding writes acking out of order) and
-  `multigent/verifier_tool/tool_regression/rtl/test_custom_mmio_campaign.py` (the full campaign wiring
-  above — command accepted, three inputs read genuinely out of order over one
-  group, one output written over a second group, completion observed, value
-  read back through the shared adapter).
 
 ## Cross-references
 

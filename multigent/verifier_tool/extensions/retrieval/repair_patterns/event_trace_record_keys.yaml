@@ -1,0 +1,14 @@
+api: multigent.verifier_tool.capture_protocol_event_trace
+source_match: validation
+detail_pattern: >-
+  \b(?:cycle_trace|transaction_trace) record has no top-level field [^;\n]+; source=\d+, line=\d+\. Use record\['event'\]
+source_designs: []
+symptom: A protocol event record is accessed as though sampled signals were top-level fields.
+applies_when: The trace ABI validator rejects a top-level key in a cycle or transaction record.
+confirm: Check which record list is being consumed and whether the key denotes an event, a sampled signal, or derived state.
+repair: >-
+  Read transaction outcomes from event, cycle predicates from events, and
+  sampled public signals from signals using their exact declared names.
+  Derive custom association or state from the recorded timeline. Test a
+  real accepted event with the required signal present.
+limit: A semantic alias is not a captured signal. Declare or derive it from available observations.

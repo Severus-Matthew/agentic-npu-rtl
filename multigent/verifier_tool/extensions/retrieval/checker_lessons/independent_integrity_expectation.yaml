@@ -1,0 +1,9 @@
+id: check.independent_integrity_expectation
+evidence: checker_counterexample
+domains: [protocol, operation]
+query: 'parity|integrity|response code'
+source_designs: [tlul_adapter_sram, tlul_sram_flat, tlul_sram_integrity_adapter]
+applies_when: Integrity fields protect a publicly observed response that has an independently predictable payload.
+check: Derive expected response fields from the accepted request and independent memory or downstream response, then encode them. Check payload and code, and require an actual matched response before awarding a hit.
+stimulus: Keep the observed code consistent with a changed payload in a control trace. The data comparison must still reject it. A trace with no response must not award a match.
+limit: A code-consistency comparison can supplement the payload check.

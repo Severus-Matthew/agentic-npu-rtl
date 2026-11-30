@@ -1,0 +1,11 @@
+api: multigent.verifier_tool.capture_protocol_event_trace
+source_match: runtime_diagnostic
+exception_type: AssertionError
+detail_pattern: '(?is).*\bno (?:destination )?completion observed\b.*'
+evidence_kind: apb_completion_post_edge_sample
+source_designs: [apbxclk, apb_cross_clock]
+symptom: The APB checker reports a missing completion after the manager consumed the response.
+applies_when: The runtime identifies a rising edge with PSEL, PENABLE, and PREADY all high immediately before the edge and an aligned TB sample taken after PSEL and PENABLE cleared.
+confirm: Use the diagnostic clock and edge time to compare the accepted public tuple against the tuple used by the failing checker.
+repair: Snapshot the settled APB control and response payload before the receiving edge. Account for one completion on the rising edge from that snapshot, including the accepted data and error. Use the contract-bound protocol event capture when it supports the receiving clock.
+limit: Preserve setup, genuine wait cycles, reset qualification, request identity, response payload, and error checks. Keep newly registered post-edge status as a separate observation.

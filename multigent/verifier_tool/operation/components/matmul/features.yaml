@@ -1,0 +1,17 @@
+aliases: [gemm, matmul, matrix_multiply, matrix_multiplication, tensor_gemm]
+optional_concepts: {}
+baseline_concepts: [dimensions, operand_values, accumulation]
+starter_bins:
+  dimensions: [fixed_shape]
+  operand_values: [zero, positive, negative, minimum, maximum]
+feature_groups:
+  post_processing:
+    description: Code-owned post-reduction GEMM stages selected individually when present in the contract.
+    optional_concepts:
+      bias:
+        applies_when: Exactly one per-output-column integer bias vector is added.
+      activation:
+        applies_when: A ReLU post-operation is declared in the arithmetic DAG.
+      quantization:
+        applies_when: One per-tensor fixed-point affine requantization stage is declared in the arithmetic DAG.
+        starter_bins: [exact, rounded, nonzero_zero_point, negative_saturation, positive_saturation]

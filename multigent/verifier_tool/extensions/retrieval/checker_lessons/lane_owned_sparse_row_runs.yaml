@@ -1,0 +1,9 @@
+id: check.lane_owned_sparse_row_runs
+evidence: checker_counterexample
+domains: [operation]
+query: 'sparse.{0,25}(row run|lane ownership)|row.{0,28}(one lane|contiguous run)|cross.lane.{0,18}row'
+source_designs: [koios_sparse_matrix_vector, spmv]
+applies_when: A sparse storage format requires each represented row to occupy one contiguous run in one lane.
+check: Walk accepted preload tuples by the frozen lane-stride order. Check row ownership when each new run begins. Build the independent arithmetic expectation only after validating this legal layout.
+stimulus: Reserve unique row IDs for normal runs and explicit zero or column-discrimination witnesses. Exercise a duplicate row in a second lane and a row reopened later in its first lane as separate negative controls.
+limit: Use the contract's declared address mapping, legal index range and row ownership rule.

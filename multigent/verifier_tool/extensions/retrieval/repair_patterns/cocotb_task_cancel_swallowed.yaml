@@ -1,0 +1,10 @@
+api: cocotb.task.Task.cancel
+source_match: runtime_diagnostic
+exception_type: RuntimeError
+detail_pattern: 'Task was cancelled, but continued running\. Did you forget to re-raise the CancelledError\?'
+source_designs: [obi_atop_flat, obi_atomic_memory_resolver]
+symptom: A coroutine resumes work or returns normally after its Task has been cancelled.
+applies_when: Cocotb reports the task did not complete cancellation as requested.
+confirm: Check who sent cancellation, whether the coroutine caught CancelledError, and whether work or a return in finally suppressed it.
+repair: Allow the cancelled coroutine to unwind and re-raise cancellation after any required cleanup. The owner can handle the expected cancellation narrowly when joining a task it cancelled. On the normal path let stimulus and collectors finish and validate their results.
+limit: Keep ordinary task exceptions visible. A cancelled monitor provides no evidence for activity after it stopped.

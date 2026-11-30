@@ -14,11 +14,13 @@ import copy
 import difflib
 import json
 import os
-import re
+from dataclasses import replace
+from functools import wraps
 from pathlib import Path
 from typing import Any, Mapping
 
 import yaml
+from jsonschema import Draft202012Validator
 
 from multigent.verifier_tool import (
     AUDIT_BEGIN_MARKER,
@@ -35,19 +37,14 @@ from multigent.verifier_tool import (
     build_extension_coverage_plan,
     build_interface_coverage_plan,
     canonical_operation_obligation_id,
-    canonicalize_operation_obligation_claim,
-    code_owned_obligations_for_supported_operations,
-    coverage_obligation_mapping_diff,
     decode_verifier_extension_transport,
     derive_interface_coverage_seed,
-    effective_operation_coverage,
-    extract_literal_coverage_obligations,
+    extension_bundle_schema,
     extract_operation_sampling_bindings,
     extract_stimulus_coverage_intents,
     finding_scope,
     install_contract_generated_block,
     install_pipeline_generated_annotations,
-    interface_vocabulary_extensions,
     merge_coverage_plans,
     normalize_operation_sampling_bindings,
     operation_plan_for_tests,
@@ -63,18 +60,35 @@ from multigent.verifier_tool import (
     supported_code_owned_concepts,
     synthesize_code_owned_operation_coverage,
     synchronize_test_coverage_metadata,
-    validate_architecture_operation_features,
-    validate_contract_generated_block,
     validate_frozen_operation_scope,
-    validate_interface_semantics,
-    validate_interface_signal_roles,
     validate_operation_coverage,
-    validate_verifier_authored_structure,
-    validate_architect_extension_requests,
     validate_verifier_extension_bundles,
     with_verifier_extension_bundle_schema,
 )
 from multigent.intake.request_builder import WORKSPACE_ROOT, build_verification_context
+from multigent.verifier_tool.orchestration.instrumentation import canonicalize_assertion_comment_aliases
+from multigent.verifier_tool.generation import (
+    CHECKPOINT_KEY, OPTIONS_KEY, SCOPE_KEY, GenerationBudgetExceeded, VerifierGenerationOptions,
+    add_generation_arguments, content_hash, generation_domains,
+    merge_domain_results, options_from_arguments, runtime_fingerprint, scoped_architecture,
+)
+from multigent.verifier_tool.prompt_guidance import render_assertion_reasoning_guidance
+from multigent.verifier_tool.prompt_context import (
+    assert_model_input_is_task_only, frozen_contract_for_prompt,
+    verification_context_for_prompt, worklist_for_prompt,
+    REPAIR_SOURCE_VIEW_GUIDANCE, SOURCE_COMPLETION_VIEW_GUIDANCE, repair_source_for_prompt,
+    repair_runtime_evidence_for_prompt,
+)
+from multigent.verifier_tool.extensions.scaffolds import render_extension_scaffold_guidance
+from multigent.verifier_tool.operation.stimulus.assessment import (
+    render_z3_assessment_guidance,
+)
+
+from multigent.verifier_tool.tb_validation import artifact as artifact_validation
+from multigent.verifier_tool.tb_validation import coverage_contract as coverage_contract_validation
+from multigent.verifier_tool.tb_validation import source as source_validation
+from multigent.verifier_tool.tb_validation.errors import ArtifactValidationError
+from multigent.verifier_tool.tb_validation.source import _owned_python_modules
 
 from .base import APIAgent, AgentConfig, AgentRuntimeError, SCHEMA_ROOT
 
@@ -82,68 +96,45 @@ from .base import APIAgent, AgentConfig, AgentRuntimeError, SCHEMA_ROOT
 VERIFIER_OUTPUT_SCHEMA = SCHEMA_ROOT / "verifier_output.schema.json"
 VERIFIER_SOURCE_REPAIR_SCHEMA = SCHEMA_ROOT / "verifier_source_repair.schema.json"
 VERIFIER_REVISION_PATCH_SCHEMA = SCHEMA_ROOT / "deterministic_verifier_patch.schema.json"
-_FORBIDDEN_IMPORT_ROOTS = {
-    "os", "sys", "io", "builtins", "ctypes", "pickle", "shutil", "subprocess", "socket", "requests", "urllib", "http", "pathlib", "glob", "importlib"
-}
-_FORBIDDEN_CALL_NAMES = {"open", "exec", "eval", "compile", "__import__"}
-_FORBIDDEN_CALL_ATTRIBUTES = {
-    "system", "popen", "run", "call", "check_call", "check_output",
-    "read_text", "read_bytes", "write_text", "write_bytes", "open", "glob", "rglob"
-}
 
 
-def _local_checker_run_calls(tree: ast.AST) -> set[ast.Call]:
-    """Recognize direct calls to a locally defined, unmodified checker method.
 
-    ``self.run()`` is a common cocotb observer entry point, not subprocess.run.
-    Unknown receivers remain forbidden. This narrow exception does not relax
-    import, dynamic execution, filesystem, or the method body's capability checks.
-    """
-    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
-    targets = []
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Assign, ast.Delete)):
-            targets.extend(node.targets)
-        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-            targets.append(node.target)
-    if any(isinstance(target, ast.Attribute) and target.attr == 'run' for target in targets):
-        return set()  # Do not exempt a rebound method.
-    permitted = set()
-    for cls in ast.walk(tree):
-        if not isinstance(cls, ast.ClassDef) or cls.bases or cls.keywords or cls.decorator_list:
-            continue
-        methods = {node.name: node for node in cls.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
-        implementation = methods.get('run')
-        if implementation is None or implementation.decorator_list or {'__getattr__', '__getattribute__'} & methods.keys():
-            continue
-        if any(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'setattr'
-               for node in ast.walk(cls)):
-            continue
-        for method in methods.values():
-            arguments = method.args.posonlyargs + method.args.args
-            if not arguments or method.decorator_list:
-                continue
-            receiver = arguments[0].arg
-            if any(isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and node.id == receiver
-                   for node in ast.walk(method)):
-                continue
-            for node in ast.walk(method):
-                if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                        and node.func.attr == 'run' and isinstance(node.func.value, ast.Name)
-                        and node.func.value.id == receiver):
-                    continue
-                owner = parents.get(node)
-                while owner is not None and not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    owner = parents.get(owner)
-                if owner is method:
-                    permitted.add(node)
-    return permitted
+def _as_agent_validation(validate):
+    @wraps(validate)
+    def call(*args, **kwargs):
+        try:
+            return validate(*args, **kwargs)
+        except ArtifactValidationError as exc:
+            raise AgentRuntimeError(str(exc)) from exc
+
+    return staticmethod(call)
 
 
 class VerifierAgent(APIAgent):
     """Generate independent verification artifacts without reading generated RTL."""
 
-    def __init__(self, *, model: str | None = None, api_mode: str | None = None) -> None:
+    _normalize_owned_source_collections = _as_agent_validation(source_validation.normalize_owned_source_collections)
+    _safe_python_filename = _as_agent_validation(source_validation.safe_python_filename)
+    _canonical_test_module = _as_agent_validation(source_validation.canonical_test_module)
+    _normalize_plan_test_modules = _as_agent_validation(source_validation.normalize_plan_test_modules)
+    _validate_tool_imports = _as_agent_validation(source_validation.validate_tool_imports)
+    _validate_python_content = _as_agent_validation(source_validation.validate_python_content)
+    _validate_cocotb_phase_safety = _as_agent_validation(source_validation.validate_cocotb_phase_safety)
+    _dut_aliases = _as_agent_validation(source_validation.resolve_dut_aliases)
+    _validate_required_signal_coverage = _as_agent_validation(source_validation.validate_required_signal_coverage)
+    _extract_coverage_obligations = _as_agent_validation(coverage_contract_validation.extract_coverage_obligations)
+    _validate_runtime_coverage_instrumentation = _as_agent_validation(coverage_contract_validation.validate_runtime_coverage_instrumentation)
+    _validate_generated_accessor_bindings = _as_agent_validation(coverage_contract_validation.validate_generated_accessor_bindings)
+    _validate_operation_coverage_sampling = _as_agent_validation(coverage_contract_validation.validate_operation_coverage_sampling)
+    _validate_context = _as_agent_validation(artifact_validation.validate_context)
+    _z3_assessment_report = _as_agent_validation(artifact_validation.z3_assessment_report)
+    _validate_prepared_result = _as_agent_validation(artifact_validation.validate_prepared_result)
+
+    def __init__(
+        self, *, model: str | None = None, api_mode: str | None = None,
+        rag_enabled: bool | None = None, domain_by_domain: bool | None = None,
+        max_generation_calls: int | None = None,
+    ) -> None:
         super().__init__(
             AgentConfig(
                 name="verifier",
@@ -153,11 +144,98 @@ class VerifierAgent(APIAgent):
             )
         )
         self.last_generated_result: dict[str, Any] | None = None
+        self.generation_options = VerifierGenerationOptions.resolve(
+            rag_enabled=rag_enabled, domain_by_domain=domain_by_domain,
+        )
+        if max_generation_calls is not None and (
+            isinstance(max_generation_calls, bool) or not isinstance(max_generation_calls, int)
+            or max_generation_calls < 1
+        ):
+            raise ValueError("max_generation_calls must be a positive integer")
+        self.max_generation_calls = max_generation_calls
+        self.last_generation_call_count = 0
+        self.last_generation_trace: dict[str, Any] = {}
+        self.last_domain_checkpoint: dict[str, Any] | None = None
+
+    def _generation_request(self, *, stage: str, **kwargs: Any) -> dict[str, Any]:
+        if self.max_generation_calls is not None:
+            if self.config.structured_attempts != 1:
+                raise AgentRuntimeError("A bounded generation budget requires structured_attempts=1")
+            if self.last_generation_call_count >= self.max_generation_calls:
+                raise GenerationBudgetExceeded("Verifier generation call budget exhausted; no additional API call was made")
+        self.last_generation_call_count += 1
+        event = {
+            "stage": stage, "status": "STARTED",
+            "prompt_sha256": content_hash(kwargs["task"]),
+            "structured_attempts_limit": self.config.structured_attempts,
+        }
+        self.last_generation_trace["calls"].append(event)
+        try:
+            result = self.run_structured(**kwargs)
+        except Exception as exc:
+            event.update(status="REQUEST_FAILED", error_type=type(exc).__name__)
+            raise
+        event.update(status="RESPONSE_RECEIVED", result_sha256=content_hash(result))
+        return result
+
+    def run(
+        self, context: Mapping[str, Any], *, workspace_dir: Path | None = None,
+        run_id: str = "manual",
+    ) -> dict[str, Any]:
+        self.last_generation_call_count = 0
+        self.last_generated_result = None
+        self.last_domain_checkpoint = None
+        self._validate_context(context)
+        prepared = dict(context)
+        prepared[OPTIONS_KEY] = self.generation_options.as_dict()
+        if CHECKPOINT_KEY in prepared and not self.generation_options.domain_by_domain:
+            raise AgentRuntimeError("A domain checkpoint cannot be resumed with domain-by-domain OFF")
+        self.last_generation_call_count = 0
+        self.last_domain_checkpoint = None
+        self.last_generation_trace = {
+            "schema_version": 1, "run_id": run_id,
+            "options": self.generation_options.as_dict(),
+            "model": self.config.model, "api_mode": self.config.api_mode,
+            "frozen_contract_sha256": content_hash(context["frozen_architecture"]),
+            "implementation_sha256": runtime_fingerprint(),
+            "max_generation_calls": self.max_generation_calls,
+            "status": "IN_PROGRESS", "calls": [], "domains": [],
+        }
+        try:
+            result = self._run(prepared, workspace_dir=workspace_dir, run_id=run_id)
+            self.last_generation_trace["status"] = result["status"]
+            self.last_generation_trace["validated_result_sha256"] = content_hash(result)
+            return result
+        except Exception as exc:
+            self.last_generation_trace.update(status="FAILED", error_type=type(exc).__name__, diagnostic=str(exc))
+            raise
+        finally:
+            # Audit data is separate from the strict model-output schema. A
+            # received response or valid domain fragment is never a final PASS.
+            self.last_generation_trace["structured_calls"] = self.last_generation_call_count
+            directory = (workspace_dir or WORKSPACE_ROOT) / "verification"
+            directory.mkdir(parents=True, exist_ok=True)
+            safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in run_id)
+            payload = json.dumps(self.last_generation_trace, indent=2) + "\n"
+            (directory / "generation_execution.json").write_text(payload, encoding="utf-8")
+            (directory / f"generation_execution-{safe_id}.json").write_text(payload, encoding="utf-8")
+            if self.last_domain_checkpoint is not None:
+                (directory / f"domain_checkpoint-{safe_id}.json").write_text(
+                    json.dumps(self.last_domain_checkpoint, indent=2) + "\n", encoding="utf-8",
+                )
 
     def load_instructions(self) -> str:
         if not self.role_skill_path.is_file():
             raise FileNotFoundError(self.role_skill_path)
         return "# INDEPENDENT VERIFIER TECHNICAL SKILL\n\n" + self.role_skill_path.read_text(encoding="utf-8") + "\n"
+
+    def build_prompt(self, task: str) -> str:
+        prompt = super().build_prompt(task)
+        try:
+            assert_model_input_is_task_only(prompt)
+        except ValueError as exc:
+            raise AgentRuntimeError(str(exc)) from exc
+        return prompt
 
     def load_output_schema(self, schema_path: Path) -> dict[str, Any]:
         schema = super().load_output_schema(schema_path)
@@ -165,10 +243,17 @@ class VerifierAgent(APIAgent):
             VERIFIER_OUTPUT_SCHEMA.resolve(),
             VERIFIER_SOURCE_REPAIR_SCHEMA.resolve(),
         }:
-            return with_verifier_extension_bundle_schema(schema)
+            schema = with_verifier_extension_bundle_schema(schema)
+            if schema_path.resolve() == VERIFIER_SOURCE_REPAIR_SCHEMA.resolve():
+                bundles = schema["properties"]["feature_extensions"]
+                schema["properties"]["feature_extensions"] = {
+                    "anyOf": [{"type": "null"}, bundles],
+                    "description": "null preserves previous bundles in this source-only patch; a nonempty array replaces the complete bundle set. Legacy [] also means no bundle updates, never deletion of frozen requests.",
+                }
+            return schema
         return schema
 
-    def run(
+    def _run(
         self,
         context: Mapping[str, Any],
         *,
@@ -193,7 +278,8 @@ class VerifierAgent(APIAgent):
             # local source substitutions; deterministic validation still checks
             # the complete reconstructed verifier result below.
             self.last_generated_result = review_draft
-            revision = self.run_structured(
+            revision = self._generation_request(
+                stage="integration_patch",
                 task=self._build_review_patch_task(context, review_draft),
                 schema_path=VERIFIER_REVISION_PATCH_SCHEMA,
                 log_name=f"verifier-{run_id}.json",
@@ -223,8 +309,11 @@ class VerifierAgent(APIAgent):
                 review = self._patch_review(context) or {}
                 findings, _, _ = finding_scope(review)
                 self.last_addressed_findings = set(range(len(findings)))
+        elif draft is None and self.generation_options.domain_by_domain:
+            result = self._generate_by_domain(context, run_id=run_id)
         elif draft is None:
-            result = self.run_structured(
+            result = self._generation_request(
+                stage="joint",
                 task=self._build_task(context),
                 schema_path=VERIFIER_OUTPUT_SCHEMA,
                 log_name=f"verifier-{run_id}.json",
@@ -234,7 +323,8 @@ class VerifierAgent(APIAgent):
             # make an extra hidden generation/retry call. Reuse valid metadata
             # so the model can spend its response on executable function bodies.
             self.last_generated_result = draft
-            sources = self.run_structured(
+            sources = self._generation_request(
+                stage="integration_source_repair",
                 task=self._build_source_repair_task(context, draft),
                 schema_path=VERIFIER_SOURCE_REPAIR_SCHEMA,
                 log_name=f"verifier-{run_id}.json",
@@ -251,6 +341,150 @@ class VerifierAgent(APIAgent):
             result=result, context=context, root=root
         )
 
+    def _validate_domain_part(
+        self, domain: str, part: dict[str, Any], context: Mapping[str, Any],
+    ) -> None:
+        # Resumed fragments did not just pass through run_structured. Recheck
+        # the canonical schema as well as source semantics before trusting them.
+        schema = super().load_output_schema(VERIFIER_OUTPUT_SCHEMA)
+        schema["properties"]["feature_extensions"] = {"type": "array", "items": extension_bundle_schema()}
+        schema["required"] = [*schema["required"], "feature_extensions"]
+        errors = sorted(Draft202012Validator(schema).iter_errors(part), key=lambda e: str(e.absolute_path))
+        if errors:
+            raise AgentRuntimeError(f"Invalid {domain} fragment schema: " + "; ".join(e.message for e in errors))
+        if part.get("status") != "VERIFICATION_READY" or part.get("architecture_conflict") is not None:
+            raise AgentRuntimeError(f"Non-ready {domain} fragment cannot be composed")
+        if domain != "operation" and part.get("operation_coverage"):
+            raise AgentRuntimeError(f"{domain} stage must leave operation_coverage empty")
+        if domain == "operation":
+            self._z3_assessment_report(part, context)
+        filenames: set[str] = set()
+        for field, owner in (("reference_files", "reference"), ("test_files", "tests")):
+            for item in part[field]:
+                filename = self._safe_python_filename(item["path"], owned_root=owner)
+                prefix = f"test_{domain}_" if owner == "tests" else f"{domain}_"
+                if not filename.startswith(prefix) or filename in filenames:
+                    raise AgentRuntimeError(f"{domain} artifact requires a unique {prefix} filename: {filename}")
+                filenames.add(filename)
+                self._validate_python_content(
+                    filename, item["content"], cocotb_required=False,
+                    cocotb_forbidden=(owner == "reference"),
+                    owned_sources=_owned_python_modules(part),
+                )
+        # A supported operation's raw module may be metadata-only: the tool
+        # installs the executable baseline. Validate that prepared copy, without
+        # copying generated blocks into immutable model-authored fragments.
+        checked = self._with_contract_generated_blocks(part, context) if domain == "operation" else part
+        for item in checked["test_files"]:
+            self._validate_python_content(item["path"], item["content"], cocotb_required=True, owned_sources=_owned_python_modules(checked))
+        self._validate_cocotb_phase_safety([
+            f["content"] for field in ("test_files", "reference_files") for f in checked[field]
+        ])
+        plan = part["verification_plan"]
+        self._normalize_plan_test_modules(plan)
+        expected = {self._canonical_test_module(f["path"]) for f in part["test_files"]}
+        if set(plan["test_modules"]) != expected or len(plan["test_modules"]) != len(expected):
+            raise AgentRuntimeError(f"{domain} plan must list exactly its own test modules")
+        if plan["top_module"] != context["frozen_architecture"]["module_manifest"]["top"]:
+            raise AgentRuntimeError(f"{domain} stage changed the frozen top module")
+        errors = validate_verifier_extension_bundles(
+            scoped_architecture(context["frozen_architecture"]["architecture_contract"], domain),
+            part.get("feature_extensions", []),
+            source_files=[*checked["reference_files"], *checked["test_files"]],
+            interface=context["frozen_architecture"]["interface_contract"],
+            require_runtime_evidence=True,
+        )
+        if errors:
+            raise AgentRuntimeError("Invalid domain extension fragment: " + "; ".join(errors))
+
+    def _generate_by_domain(self, context: Mapping[str, Any], *, run_id: str) -> dict[str, Any]:
+        architecture = context["frozen_architecture"]["architecture_contract"]
+        domains = generation_domains(architecture)
+        identity = {
+            "frozen_contract_sha256": content_hash(context["frozen_architecture"]),
+            "implementation_sha256": self.last_generation_trace["implementation_sha256"],
+            "options": self.generation_options.as_dict(),
+            "model": self.config.model, "api_mode": self.config.api_mode,
+        }
+        checkpoint = copy.deepcopy(context.get(CHECKPOINT_KEY, {}))
+        if checkpoint and any(checkpoint.get(k) != v for k, v in identity.items()):
+            raise AgentRuntimeError("Domain checkpoint contract, options or model changed; start a fresh run")
+        completed = checkpoint.get("completed", [])
+        if not isinstance(completed, list) or [p.get("domain") for p in completed] != list(domains[:len(completed)]):
+            raise AgentRuntimeError("Invalid or reordered domain checkpoint")
+        parts: list[tuple[str, Mapping[str, Any]]] = []
+        for entry in completed:
+            domain, part = entry["domain"], entry["result"]
+            if entry.get("sha256") != content_hash(part):
+                raise AgentRuntimeError("Domain checkpoint artifact hash mismatch")
+            self._validate_domain_part(domain, part, context)
+            parts.append((domain, part))
+            self.last_generation_trace["domains"].append({"domain": domain, "status": "RESUMED_VALID_FRAGMENT", "sha256": content_hash(part)})
+        for domain in domains[len(completed):]:
+            stage_context = copy.deepcopy(dict(context))
+            stage_context.pop(CHECKPOINT_KEY, None)
+            stage_context[SCOPE_KEY] = {"domain": domain}
+            shared_seed = parts[0][1]["verification_plan"]["seed"] if parts else None
+            repair = checkpoint.get("candidate") if checkpoint.get("pending_domain") == domain else None
+            stage_instructions = f"""DOMAIN-BY-DOMAIN GENERATION: {domain}
+The complete frozen hardware contract below is unchanged. This response is only a
+{domain} fragment, NOT a whole-contract PASS. Generate only the extension requests
+in this stage's exact worklist. Other domains are pending or already immutable.
+Use reference/{domain}_*.py and tests/test_{domain}_*.py filenames exclusively.
+Your plan must list exactly your own modules. Do not rewrite another domain.
+Only operation may emit operation_coverage; other stages must emit []. The
+operation stage also supplies the shared reference model and code-owned/formula
+campaign. Supported protocol/lifecycle checks remain deterministically assembled.
+Every non-operation test must independently start its clock, reset and activate
+the real DUT as required; it cannot rely on another test's execution or state.
+Shared seed: {shared_seed if shared_seed is not None else 'choose one nonnegative seed; later stages must preserve it'}.
+Global requirements described below apply to the final composition, not to this
+fragment in isolation. Keep all output-schema fields, using empty arrays where
+another domain owns the work. Do not report other pending domains as gaps.
+"""
+            if repair is not None:
+                stage_instructions += "\nRepair only this rejected fragment using these deterministic findings:\n" + json.dumps({"findings": checkpoint.get("findings", []), "previous_fragment": repair}) + "\n"
+            self.last_domain_checkpoint = {
+                **identity, "completed": copy.deepcopy(completed),
+                "pending_domain": domain, "candidate": None, "findings": [],
+            }
+            event = {"domain": domain, "status": "IN_PROGRESS"}
+            self.last_generation_trace["domains"].append(event)
+            try:
+                raw = self._generation_request(
+                    stage=domain, task=stage_instructions + "\n" + self._build_task(stage_context),
+                    schema_path=VERIFIER_OUTPUT_SCHEMA,
+                    log_name=f"verifier-{run_id}-domain-{domain}.json",
+                )
+                part = self._normalize_owned_source_collections(decode_verifier_extension_transport(raw))
+                if part.get("status") == "ARCHITECTURE_CONFLICT":
+                    # A real conflict terminates the entire generation. Never
+                    # combine preceding fragments into a partial ready result.
+                    self.last_domain_checkpoint = None
+                    event["status"] = "ARCHITECTURE_CONFLICT"
+                    return part
+                self.last_domain_checkpoint["candidate"] = copy.deepcopy(part)
+                self._validate_domain_part(domain, part, context)
+                if shared_seed is not None and part["verification_plan"]["seed"] != shared_seed:
+                    raise AgentRuntimeError("Domain stage changed the shared simulation seed")
+            except Exception as exc:
+                event.update(status="REJECTED_OR_INCOMPLETE", diagnostic=str(exc))
+                self.last_domain_checkpoint["findings"] = [str(exc)]
+                raise
+            event.update(status="VALID_FRAGMENT_NOT_FINAL_PASS", sha256=content_hash(part))
+            completed.append({"domain": domain, "result": part, "sha256": content_hash(part)})
+            parts.append((domain, part))
+            checkpoint = {}  # A rejected candidate belongs to one stage only.
+        try:
+            result = merge_domain_results(
+                parts, architecture=architecture,
+                top_module=context["frozen_architecture"]["module_manifest"]["top"],
+            )
+        except ValueError as exc:
+            raise AgentRuntimeError(str(exc)) from exc
+        self.last_domain_checkpoint = None
+        return result
+
     @staticmethod
     def _patch_review(context: Mapping[str, Any]) -> Mapping[str, Any] | None:
         """Return the one deterministic local-repair request, including old state."""
@@ -266,12 +500,26 @@ class VerifierAgent(APIAgent):
         review = VerifierAgent._patch_review(context)
         if not isinstance(review, Mapping):
             return None
+        if VerifierAgent._requires_full_artifact_repair(review):
+            return None
         draft = review.get("previous_verifier_output")
         if not isinstance(draft, Mapping) or draft.get("status") != "VERIFICATION_READY":
             return None
         if not draft.get("reference_files") or not draft.get("test_files"):
             return None
         return copy.deepcopy(dict(draft))
+
+    @staticmethod
+    def _requires_full_artifact_repair(review: Mapping[str, Any]) -> bool:
+        # These artifact fields are outside the Python-source/coverage-leaf patch
+        # ABI. Regeneration uses the same one counted request, not a hidden retry.
+        messages = [str(review.get('validator_error', ''))]
+        already = set(review.get('already_addressed_findings', []))
+        messages.extend(str(item.get('evidence', '')) for index, item in enumerate(review.get('findings', []))
+                        if index not in already and isinstance(item, Mapping))
+        return any('verification_plan' in message or 'Verification plan top=' in message or 'full regression group' in message
+                   or 'randomized_test_count=' in message or 'timeout_seconds=' in message
+                   for message in messages)
 
     @classmethod
     def _apply_review_patch(
@@ -328,6 +576,12 @@ class VerifierAgent(APIAgent):
         # (e.g. several no-op patches), and reporting only the first forces one
         # wasted retry per defect instead of fixing them all in the next turn.
         patch_errors: list[str] = []
+        # Every anchor/line in one model response refers to the supplied draft.
+        # Resolve against that immutable input, then apply disjoint edits from
+        # the end; earlier insertions must not invalidate later coordinates.
+        planned_source_edits: dict[str, list[tuple[int,int,str]]] = {}
+        active_source_findings: dict[int,set[int]] = {}
+        accepted_source_patches: set[int] = set()
         for index, patch in enumerate(patches):
             finding_indices = set(patch.get("finding_indices", []))
             if (
@@ -339,6 +593,7 @@ class VerifierAgent(APIAgent):
                 # Ignore stale replays (including no-ops/old anchors) instead of
                 # rejecting the genuinely new patches in the same response.
                 continue
+            active_source_findings[index]=finding_indices & expected_findings
             raw_path = str(patch.get("path", ""))
             parts = Path(raw_path).parts
             if len(parts) != 2 or parts[0] not in {"reference", "tests"}:
@@ -396,16 +651,26 @@ class VerifierAgent(APIAgent):
                     f"patch {index} attempts to replace the entire file; use local edits"
                 )
                 continue
-            occurrences = content.count(old_text)
             starts: list[int] = []
             search_start = content.find(old_text)
             while search_start != -1:
                 starts.append(search_start)
                 search_start = content.find(old_text, search_start + 1)
+            if owner == "tests" and starts:
+                editable_starts = [offset for offset in starts
+                    if not cls._patch_touches_generated_block(
+                        content, old_text, new_text=new_text, start=offset)]
+                if not editable_starts:
+                    patch_errors.append(f"patch {index} may not edit pipeline-generated TB blocks")
+                    continue
+                # Omitted implementations are not editable anchor candidates.
+                # A hidden identical helper must not make a visible anchor ambiguous.
+                starts = editable_starts
+            occurrences = len(starts)
             selected_start: int | None = None
             if occurrences == 0:
                 patch_errors.append(
-                    f"patch {index} {cls._describe_patch_mismatch(old_text, content, path, occurrences)}"
+                    f"patch {index} {cls._describe_patch_mismatch(old_text, content, path, occurrences, occurrence_starts=starts)}"
                 )
                 continue
             if occurrences == 1:
@@ -420,7 +685,7 @@ class VerifierAgent(APIAgent):
                     continue
             elif occurrence_line is None:
                 patch_errors.append(
-                    f"patch {index} {cls._describe_patch_mismatch(old_text, content, path, occurrences)}"
+                    f"patch {index} {cls._describe_patch_mismatch(old_text, content, path, occurrences, occurrence_starts=starts)}"
                 )
                 continue
             else:
@@ -456,12 +721,20 @@ class VerifierAgent(APIAgent):
                     f"patch {index} has invalid finding_indices={sorted(finding_indices)}"
                 )
                 continue
+            end=selected_start+len(old_text)
+            if any(selected_start<prior_end and prior_start<end
+                   for prior_start,prior_end,_ in planned_source_edits.get(path,[])):
+                patch_errors.append(f"patch {index} overlaps another source patch in {path}; use disjoint anchors in the supplied draft")
+                continue
             addressed_findings.update(usable)
-            files[path]["content"] = (
-                content[:selected_start]
-                + new_text
-                + content[selected_start + len(old_text):]
-            )
+            planned_source_edits.setdefault(path,[]).append((selected_start,end,new_text))
+            accepted_source_patches.add(index)
+
+        for path,edits in planned_source_edits.items():
+            content=str(files[path]['content'])
+            for start,end,replacement in sorted(edits,reverse=True):
+                content=content[:start]+replacement+content[end:]
+            files[path]['content']=content
 
         # STIMULUS_COVERAGE_INTENTS is re-derived and re-rendered by the pipeline
         # at persist time (see _with_contract_generated_blocks), so a raw source
@@ -577,6 +850,12 @@ class VerifierAgent(APIAgent):
             files[target_path]["content"] = "\n".join(lines) + "\n"
             addressed_findings.update(usable)
         if patch_errors:
+            # One valid edit does not finish a finding when another edit for
+            # that same finding was rejected. Retain valid source changes, but
+            # keep the incomplete finding open for the next bounded repair.
+            incomplete=set().union(*(indices for index,indices in active_source_findings.items()
+                                     if index not in accepted_source_patches))
+            addressed_findings.difference_update(incomplete)
             raise ReviewPatchPartialFailure(
                 "Verifier source patches rejected: " + "; ".join(patch_errors),
                 partial_result=result,
@@ -682,7 +961,8 @@ class VerifierAgent(APIAgent):
         return False
 
     @staticmethod
-    def _describe_patch_mismatch(old_text: str, content: str, path: str, occurrences: int) -> str:
+    def _describe_patch_mismatch(old_text: str, content: str, path: str, occurrences: int,
+                                 *, occurrence_starts: list[int] | None = None) -> str:
         """Give the next attempt concrete evidence instead of just a count.
 
         LLMs are unreliable at exact substring counting/matching over long
@@ -716,11 +996,13 @@ class VerifierAgent(APIAgent):
                 "whitespace, quotes, and whether a prior edit in this same batch "
                 "already changed this region)"
             )
-        starts = []
-        start = content.find(old_text)
-        while start != -1:
-            starts.append(start)
-            start = content.find(old_text, start + 1)
+        starts = occurrence_starts
+        if starts is None:
+            starts = []
+            start = content.find(old_text)
+            while start != -1:
+                starts.append(start)
+                start = content.find(old_text, start + 1)
         locations = ", ".join(f"line {line_of(s)}" for s in starts)
         return (
             f"old_text must occur exactly once in {path}; found {occurrences} "
@@ -729,6 +1011,59 @@ class VerifierAgent(APIAgent):
             "occurrence_line to the exact one-based start line of the ONE occurrence "
             "you mean. Do not guess a different label or add a placeholder call"
         )
+
+    @staticmethod
+    def _assertion_prompt_guidance(context: Mapping[str, Any], *, draft=None) -> str:
+        scope = context.get(SCOPE_KEY, {})
+        if not isinstance(scope, Mapping):
+            raise ValueError("Verifier generation scope must be a mapping")
+        domain = scope.get("domain")
+        sections = [
+            render_assertion_reasoning_guidance(domain=domain),
+            render_extension_scaffold_guidance(domain=domain),
+        ]
+        if context.get("verification_policy", {}).get("randomized_stimulus_enabled") is False:
+            sections.append("RUN POLICY: Randomized stimulus is disabled. This overrides general "
+                "random-input examples below. Set verification_plan.randomized_test_count=0. "
+                "Use directed or solver-generated inputs and deliberate timing scenarios only; "
+                "do not generate random values or random timing, even with a fixed seed. "
+                "Preserve this policy during every repair.")
+        from multigent.verifier_tool.orchestration.python_preflight import render_tool_import_guidance
+        sections.append(render_tool_import_guidance())
+        from multigent.verifier_tool.components.local import render_component_extension_guidance
+        from multigent.verifier_tool.components.observation import render_observation_adapter_guidance
+        sections.append(render_component_extension_guidance())
+        if domain in (None, 'operation'):
+            sections.append(render_observation_adapter_guidance())
+        if domain in (None, "operation"):
+            from multigent.verifier_tool.operation.coverage.sampling import render_operation_binding_guidance
+            sections.append(render_operation_binding_guidance())
+            from multigent.verifier_tool.pool.operation_metadata.protocol import render_io_decoder_guidance
+            decoder_guidance = render_io_decoder_guidance(
+                context.get('frozen_architecture', {}).get('architecture_contract', {}))
+            if decoder_guidance:
+                sections.append(decoder_guidance)
+            sections.append('''CHECKED-JOB RECORD SHAPE
+For functional jobs use the four positional arguments plus literal operations/label:
+_contract_record_checked_stimulus("directed",
+    {"<exact input data_object>": accepted_logical_inputs},
+    {"<exact output data_object>": independent_golden_outputs},
+    {"<exact output data_object>": observed_logical_outputs},
+    operations=("<exact operation name>",), label="<literal case>")
+Do not copy inputs into expected/observed, pass a tolerance argument, or use a
+runtime variable for operations/label. The central comparison uses the frozen
+maximum_absolute_error_raw_lsb for logical output integers only; shape/count and
+captured input/output provenance remain exact. Check status/framing separately.
+If a finding targets verification_plan, that field is outside the local source
+patch ABI: regenerate the complete structured artifact, never patch an imaginary
+verification/verification_plan.json. Keep required tests and policy limits.''')
+        assessment_guidance = render_z3_assessment_guidance(context)
+        if assessment_guidance:
+            sections.append(assessment_guidance)
+        if VerifierGenerationOptions.from_context(context).rag_enabled:
+            from multigent.verifier_tool.extensions.retrieval.usage import render_support
+            sections.append(render_support(context, draft=draft))
+        return "\n\n".join(sections)
 
     @classmethod
     def _build_review_patch_task(
@@ -741,11 +1076,20 @@ class VerifierAgent(APIAgent):
         for field, owner in (("reference_files", "reference"), ("test_files", "tests")):
             for item in draft[field]:
                 filename = cls._safe_python_filename(str(item["path"]), owned_root=owner)
-                files.append({"path": f"{owner}/{filename}", "content": item["content"]})
+                view = (repair_source_for_prompt(item["content"]) if owner == "tests"
+                        else {"content": item["content"]})
+                files.append({"path": f"{owner}/{filename}", **view})
         findings, already_addressed, expected_findings = finding_scope(review)
         envelope = {
             "user_request": context["user_request"],
-            "frozen_architecture": context["frozen_architecture"],
+            "verification_policy": context["verification_policy"],
+            "frozen_architecture": frozen_contract_for_prompt(context["frozen_architecture"]),
+            "extension_worklist": worklist_for_prompt(render_requested_extension_worklist(
+                context["frozen_architecture"]["architecture_contract"],
+                context["frozen_architecture"]["interface_contract"],
+                rag_enabled=VerifierGenerationOptions.from_context(context).rag_enabled,
+                retrieval_phase="repair",
+            )),
             "review_findings": [
                 {"index": index, **dict(finding)}
                 for index, finding in enumerate(findings)
@@ -757,25 +1101,38 @@ class VerifierAgent(APIAgent):
             "files": files,
         }
         coverage_feedback = context.get("coverage_closure_review")
+        from multigent.verifier_tool.prompt_context import artifact_feedback_for_prompt
+        feedback = None
+        coverage_key = None
         if isinstance(coverage_feedback, Mapping):
             feedback = {
                 key: copy.deepcopy(coverage_feedback[key])
                 for key in (
                     "missing_bins", "covered_bins", "bin_hits",
-                    "missing_bin_definitions", "stimulus_summary",
+                    "missing_bin_definitions", "stimulus_summary", "solver_reachability",
+                    "operation_sampling", "instruction",
                 )
                 if key in coverage_feedback
             }
+            feedback = artifact_feedback_for_prompt(feedback)
             if {"runtime_report_missing", "invalid_runtime_report"} & set(
                 map(str, feedback.get("missing_bins", []))
             ):
-                envelope["coverage_report_failure"] = feedback
+                coverage_key = "coverage_report_failure"
             else:
-                envelope["coverage_hit_feedback"] = feedback
+                coverage_key = "coverage_hit_feedback"
+            envelope[coverage_key] = feedback
         if isinstance(review.get("runtime_evidence"), Mapping):
-            envelope["runtime_failure_evidence"] = copy.deepcopy(
-                review["runtime_evidence"]
+            envelope["runtime_failure_evidence"] = repair_runtime_evidence_for_prompt(
+                review["runtime_evidence"], coverage_feedback=feedback, coverage_key=coverage_key,
             )
+        targeted_repair_guidance = ""
+        if any(finding.get("target_kind") for finding in envelope["review_findings"]):
+            targeted_repair_guidance = """For Debugger referrals, use each finding's target_kind,
+target and recommended_change to localize the repair. Check the diagnosis against the frozen
+contract and cited execution evidence. A source target names the observed version and line.
+An operation predicate target names the exact metadata bin. Other hit gaps are context.
+Apply related edits only when needed to complete the cited repair.\n"""
         declared_module_names = ", ".join(
             sorted(
                 str(item["name"])
@@ -784,11 +1141,18 @@ class VerifierAgent(APIAgent):
         ) or "none"
         return f"""Repair the reviewed verifier artifacts with local source patches.
 
-The complete previously accepted oracle/TB is supplied below. Return only the
+{cls._assertion_prompt_guidance(context, draft=draft)}
+
+{REPAIR_SOURCE_VIEW_GUIDANCE}
+
+{targeted_repair_guidance}
+The Verifier-owned portions of the prior oracle/TB are supplied below. Return only the
 smallest exact old_text -> new_text source substitutions and, when coverage bins or
 point fields change, leaf-level metadata_edits needed for the enumerated findings.
 Do not regenerate or return a complete file or coverage catalog. Preserve all
-unaffected source, metadata, valid stimulus and checks. Each old_text must occur
+unaffected source, metadata, valid stimulus and checks. Resolve every anchor against
+the supplied draft BEFORE any patch in this response is applied; occurrence_line
+uses that original draft. Patches in one response must not overlap. Each old_text must occur
 exactly once in its named file unless occurrence_line deterministically selects
 one of several identical occurrences. Set occurrence_line=null when old_text is
 unique. If patch_validation_error lists identical start lines, either widen the
@@ -818,18 +1182,19 @@ between the preserved annotations end marker and monitor begin marker); the mark
 text must remain byte-for-byte unchanged. A temporal extension must
 drive real DUT signals, collect simulator-derived evidence across cycles, enforce its
 declared bound, and classify the exact declared coverage-bin names. Its reachable test
-must require a named positive bin from observed evidence; checking only a dict/type is
-not coverage. Use cycle/window parameters to shape an actual loop or driver schedule;
-invoke every declared scenario with its exact parameter values. Start any DUT-observing
+must classify bins from observed evidence, not merely check a dict/type.
+Do not assert a runtime bin hit: an empty hit set can be a stimulus gap.
+Use cycle/window parameters to shape an actual loop or driver schedule.
+Self-check predicate reachability with legal positive and negative cases, separately
+from DUT hit counts. Start any DUT-observing
 temporal coverage monitor concurrently before the directed stimulus. For every
 DUT-produced output-channel extension, temporal or not, start the code-owned
 campaign/driver (or fully drive command and operand inputs) so VALID can actually
 occur. A standalone cocotb extension test must start every clock domain it uses,
 directly or through a reachable helper, unless the invoked campaign does so. Importing
-Clock or only awaiting RisingEdge does not start a clock. Assert explicit trigger evidence such as
-``assert trigger_seen`` or ``assert stall_count > 0`` before crediting a temporal bin;
-merely storing a ``triggered`` field without asserting it is insufficient; idle/empty traces
-must fail. Import a cocotb decorator root before defining its
+Clock or only awaiting RisingEdge does not start a clock. Award temporal bins only
+from actual trigger evidence; idle/empty traces earn no hit, but missing activation
+alone is not a DUT correctness failure. Import a cocotb decorator root before defining its
 decorated test. Assigning a parameter to ``_`` is still unused. Merely returning ``invoked``/``sampled``
 markers or reading one instantaneous snapshot is not a fix.
 If the finding says the entire LLM-owned file is invalid Python and no generated block
@@ -837,23 +1202,20 @@ was installed, replace that exact invalid file content with a complete valid loc
 module in one patch. Whole-file replacement remains forbidden for valid Python files.
 If coverage_hit_feedback is present, treat its hit counts as the authoritative
 result of the previous executed regression. Keep the already covered scenarios;
-add real DUT-driven, checked stimulus for every missing bin, using
-missing_bin_definitions to target the actual predicate and stimulus_summary to
-avoid repeating unsuccessful schedules. Never claim or synthesize a hit. The
-pipeline reruns the full TB after this local patch and repeats coverage closure
-until every required bin is hit or the bounded Verifier budget is exhausted.
+inspect whether each missing bin has a meaningful predicate and a contract-legal
+witness. A reachable unhit bin is a stimulus gap, not an assertion/coverage-quality
+failure. Impossible or incorrect predicates need correction; uncertain reachability
+remains explicit. Use missing_bin_definitions and stimulus_summary as evidence.
+Never claim or synthesize a hit, or assert that all intended bins were hit.
 If coverage_report_failure is present, there are no trustworthy hit results:
 repair only the report/instrumentation failure named by the findings. Do not
 invent bin hits or add stimulus for the report-missing sentinel.
 operation_coverage (operation names, coverpoints, bins, predicates, intents,
 descriptions) is never literal text inside any source file, in any format,
 including as an embedded YAML/JSON-looking block: it is supplied to you and
-returned to the runtime purely as structured data. A finding that says a
-coverpoint or bin definition is wrong (wrong bins, wrong predicate, wrong value
-space, stale/impossible bin) is corrected only through metadata_edits, never
-through a patches old_text/new_text substitution; a patches entry whose
-old_text looks like coverage-catalog content will always fail to match any
-real file and wastes the whole edit. Use a patches entry only to change actual
+returned to the runtime purely as structured data. Correct an operation_coverage
+definition through metadata_edits. For an executable predicate or sampling binding
+in Verifier-owned Python, patch the cited source. Use a patches entry only to change actual
 Python source text (stimulus, checkers, helper functions, comments).
 One edit may address multiple findings. Use value_json for metadata scalar values,
 one appended coverpoint, or one appended bin. Named selectors are stable and never
@@ -906,17 +1268,11 @@ metadata_edits addressing only what genuinely still needs to change, or a
 smaller predicate/intent refinement, referencing this finding's index.
 
 Every bare `assert` you add or leave in a patched region needs a feature comment
-on the line immediately above it, in exactly this literal form:
-`# LLM-GENERATED OPERATION ASSERTION [feature]` — this is the only comment the
-runtime recognizes for a Verifier-authored assert, including one that checks a
-protocol/signal-level concept (reset behavior, error behavior, channel
-handshake/stall state, illegal-command recovery timing, and similar): the
-bracketed feature is a free-form label naming what the assert checks, not
-restricted to an operation-catalog id. No other comment text satisfies this —
-not `# FEATURE: x`, not `# PROTOCOL ASSERTION [x]`, not a plain description —
-only this exact bracketed form. Adding an assert without also adding its
-comment in the same patch, or resubmitting one you already tried without
-fixing its wording, wastes the edit.
+immediately above it. Use `# PROTOCOL ASSERTION [exact_feature_id]` for protocol
+or lifecycle checks, or `# LLM-GENERATED OPERATION ASSERTION [exact_feature_id]`
+for residual operation checks. Preserve the exact feature association; do not
+relabel a pipeline-owned duplicate as a different property. A plain description
+or `# FEATURE ASSERTION [...]` is not the canonical annotation.
 
 Do not edit either PIPELINE-GENERATED VERIFIER ANNOTATIONS or CONTRACT-GENERATED
 PROTOCOL MONITOR blocks with a source patch; code owns them, and the runtime
@@ -975,6 +1331,40 @@ FROZEN INPUT, FINDINGS, AND EXISTING SOURCES
         interface_plan = build_interface_coverage_plan(
             context["frozen_architecture"]["interface_contract"]
         )
+        known_annotation_domains = {str(item["id"]): "protocol"
+                                    for item in interface_plan.get("obligations", [])}
+        for request in context["frozen_architecture"]["architecture_contract"].get("verification_extensions", []):
+            for identity in (str(request["id"]), "extension." + str(request["id"])):
+                known_annotation_domains[identity] = str(request["domain"])
+        from multigent.verifier_tool.extensions.assertion_annotations import annotate_bound_assertions
+        from multigent.verifier_tool.orchestration.failure_reporting import same_test_source
+        requests = {str(r["id"]): r for r in context["frozen_architecture"]["architecture_contract"].get("verification_extensions", [])}
+        for item in prepared.get("test_files", []):
+            item["content"] = canonicalize_assertion_comment_aliases(item["content"], known_annotation_domains)
+            bindings = {}
+            parameters = set()
+            for bundle in prepared.get("feature_extensions", []):
+                if not isinstance(bundle, Mapping):
+                    continue
+                request = requests.get(str(bundle.get("request_id", "")))
+                if request is None:
+                    continue
+                parameters.update(request.get("parameters", {}))
+                for branch in ("assertion", "coverage", "stimulus"):
+                    branch_spec = bundle.get(branch, {})
+                    if isinstance(branch_spec, Mapping) and isinstance(branch_spec.get("parameters", {}), Mapping):
+                        parameters.update(branch_spec.get("parameters", {}))
+                assertion_spec = bundle.get("assertion", {})
+                implementation = assertion_spec.get("implementation", {}) if isinstance(assertion_spec, Mapping) else {}
+                if not isinstance(implementation, Mapping):
+                    continue
+                if (implementation.get("kind") == "verifier_python"
+                        and same_test_source(str(implementation.get("file", "")), str(item["path"]))):
+                    bindings.setdefault(str(implementation.get("symbol", "")), set()).add((str(request["domain"]), str(request["id"])))
+            item["content"] = annotate_bound_assertions(
+                item["content"], assertions={name: next(iter(values)) for name, values in bindings.items() if len(values) == 1},
+                configuration_parameters=frozenset(parameters),
+            )
         operation_metadata = build_architect_operation_metadata(
             context["frozen_architecture"]["architecture_contract"],
             context["frozen_architecture"]["interface_contract"],
@@ -1043,6 +1433,9 @@ FROZEN INPUT, FINDINGS, AND EXISTING SOURCES
                 )
             )
             for index, item in enumerate(prepared["test_files"]):
+                from multigent.verifier_tool.orchestration.failure_reporting import execution_role_bindings
+                file_plan = {**interface_plan, "execution_roles": execution_role_bindings(
+                    prepared.get("feature_extensions", []), str(item["path"]))}
                 item["content"] = normalize_operation_sampling_bindings(
                     str(item["content"]),
                     code_owned_ids=code_owned_ids,
@@ -1054,7 +1447,7 @@ FROZEN INPUT, FINDINGS, AND EXISTING SOURCES
                     )
                 item["content"] = install_contract_generated_block(
                     str(item["content"]),
-                    interface_plan,
+                    file_plan,
                     context["frozen_architecture"]["architecture_contract"],
                     include_automatic_campaign=(
                         any_operation_campaign_supported and index == 0
@@ -1140,6 +1533,8 @@ FROZEN INPUT, FINDINGS, AND EXISTING SOURCES
         review = context.get("semantic_validation_review")
         if not isinstance(review, Mapping):
             return None
+        if VerifierAgent._requires_full_artifact_repair(review):
+            return None
         draft = review.get("previous_verifier_output")
         if not isinstance(draft, Mapping) or draft.get("status") != "VERIFICATION_READY":
             return None
@@ -1166,7 +1561,11 @@ FROZEN INPUT, FINDINGS, AND EXISTING SOURCES
         result["status"] = sources["status"]
         result["architecture_conflict"] = sources["architecture_conflict"]
         result["known_verification_gaps"] = list(sources["known_verification_gaps"])
-        if "feature_extensions" in sources:
+        # This is a source-patch response, not a fresh Verifier result. A strict
+        # API cannot omit a required field; null (and legacy []) denotes no
+        # metadata update. Dropping a frozen request is never a legal edit, and
+        # all preserved bundles still undergo full source/runtime validation.
+        if sources.get("feature_extensions"):
             result["feature_extensions"] = copy.deepcopy(
                 list(sources["feature_extensions"])
             )
@@ -1175,6 +1574,7 @@ FROZEN INPUT, FINDINGS, AND EXISTING SOURCES
                 raise AgentRuntimeError("ARCHITECTURE_CONFLICT must not emit source files")
             result["reference_files"] = []
             result["test_files"] = []
+            result["feature_extensions"] = []
             return result
         expected = {}
         for field, owner in (("reference_files", "reference"), ("test_files", "tests")):
@@ -1212,6 +1612,7 @@ FROZEN INPUT, FINDINGS, AND EXISTING SOURCES
             "user_request", "verification_policy", "frozen_architecture",
             "execution_configuration", "provenance",
         ) if key in context}
+        envelope = verification_context_for_prompt(envelope)
         envelope["verification_plan"] = draft["verification_plan"]
         envelope["operation_coverage"] = draft["operation_coverage"]
         envelope["feature_extensions"] = draft.get("feature_extensions", [])
@@ -1219,10 +1620,12 @@ FROZEN INPUT, FINDINGS, AND EXISTING SOURCES
         # as first generation.  Without this worklist the model sees helper IDs
         # in the old bundle but loses their inspected signatures, runtime
         # bindings, execution ownership, and residual boundary on every retry.
-        rendered_extension_worklist = render_requested_extension_worklist(
+        rendered_extension_worklist = worklist_for_prompt(render_requested_extension_worklist(
             context["frozen_architecture"]["architecture_contract"],
             context["frozen_architecture"]["interface_contract"],
-        )
+            rag_enabled=VerifierGenerationOptions.from_context(context).rag_enabled,
+            retrieval_phase="repair",
+        ))
         try:
             envelope["extension_worklist"] = yaml.safe_load(
                 rendered_extension_worklist
@@ -1253,20 +1656,32 @@ FROZEN INPUT, FINDINGS, AND EXISTING SOURCES
         envelope["validator_error"] = (
             review.get("validator_error") if isinstance(review, Mapping) else None
         )
-        envelope["planned_files"] = [
-            {**{key: value for key, value in item.items() if key != "content"},
-             "path": f"{owner}/{cls._safe_python_filename(item['path'], owned_root=owner)}",
-             "previous_content": item["content"]}
-            for field, owner in (("reference_files", "reference"), ("test_files", "tests"))
-            for item in draft[field]
-        ]
+        if isinstance(review, Mapping) and review.get("response_delivery_error"):
+            envelope["response_delivery_error"] = review["response_delivery_error"]
+        # A source+bundle correction uses a different schema from a local
+        # source patch, but must not lose the same actionable review findings.
+        envelope["repair_findings"] = (
+            copy.deepcopy(review.get("findings", [])) if isinstance(review, Mapping) else []
+        )
+        if isinstance(review, Mapping) and isinstance(review.get("runtime_evidence"), Mapping):
+            envelope["runtime_failure_evidence"] = repair_runtime_evidence_for_prompt(review["runtime_evidence"])
+        envelope["planned_files"] = []
+        for field, owner in (("reference_files", "reference"), ("test_files", "tests")):
+            for item in draft[field]:
+                view = (repair_source_for_prompt(item["content"], preserve_line_numbers=False) if owner == "tests"
+                        else {"content": item["content"]})
+                envelope["planned_files"].append({
+                    **{key: value for key, value in item.items() if key != "content"},
+                    "path": f"{owner}/{cls._safe_python_filename(item['path'], owned_root=owner)}",
+                    "previous_content": view["content"],
+                    **{key: value for key, value in view.items() if key != "content"}})
         declared_module_names = ", ".join(
             sorted(
                 str(item["name"])
                 for item in context["frozen_architecture"]["module_manifest"]["modules"]
             )
         ) or "none"
-        return """Complete the missing executable sources in one counted Verifier correction.
+        return cls._assertion_prompt_guidance(context, draft=draft) + "\n\n" + SOURCE_COMPLETION_VIEW_GUIDANCE + "\n\n" + """Complete the missing executable sources in one counted Verifier correction.
 
 validator_error names the exact defect that made previous_content invalid. Preserve
 unaffected behavior and file paths, but you may rewrite the Verifier-owned portion of
@@ -1275,6 +1690,9 @@ before stimulus and feed both assertion and coverage). The schema still requires
 complete resulting content of every file you choose to return; unchanged planned files
 may be omitted as described below. Never treat your own previous source, its generated
 marker placement, or a requested source correction as an ARCHITECTURE_CONFLICT.
+
+If response_delivery_error is present, the previous response was incomplete.
+Still fix validator_error. Return only changed files and keep incidental text short.
 
 Exception: if a specific file's previous_content is itself genuinely incomplete or
 truncated independent of validator_error — it ends mid-statement, or ends cleanly
@@ -1310,9 +1728,13 @@ while leaving the assert in place, or renaming its label, does not resolve this
 error and produces the opposite "assert needs a feature comment" error instead —
 the assert itself must go.
 
-Return only status, files (path and complete content), architecture_conflict,
-known_verification_gaps, and feature_extensions when the validator error implicates
-that field. Otherwise omit feature_extensions and the previous bundle is preserved.
+Return status, files (path and complete content), architecture_conflict,
+known_verification_gaps, and feature_extensions. Use feature_extensions=null when
+the source correction does not require bundle changes: strict transport requires
+the field, so it cannot be omitted. Legacy [] also means no bundle updates in this
+source-only patch, never deletion of required frozen requests. A fresh complete
+generation must still return all required bundles. If bundle metadata needs changes,
+return the complete resulting NONEMPTY bundle set, including unaffected bundles.
 When feature_extensions is implicated, mechanically rebuild the affected bundle and
 source together: bindings must contain every required-observation name from the frozen
 request; assertion, coverage, and stimulus must use three distinct module-level
@@ -1320,16 +1742,38 @@ functions; declare in each branch only parameters that its own function consumes
 every scenario with its exact values; and have one reachable cocotb test start a
 free-running Clock for every independently driven clock signal used by that test
 (directly or through a reachable helper), then start the observer before stimulus,
-assert the checker result, consume the coverage result, and require an exact declared
-bin. Importing Clock or only awaiting RisingEdge does not start a clock. Do not copy all Architect request parameters into
+assert the checker result and record only coverage bins supported by evidence.
+Do not assert a runtime bin hit. Importing Clock or only awaiting RisingEdge does not start a clock. Do not copy all Architect request parameters into
 all three branch parameter maps merely because they exist in the request.
+Independent expectation/configuration arguments such as expected_payloads must be
+declared in that branch's parameters (with an independent reference default). Otherwise
+an undeclared argument is treated as required observed evidence and must be DUT-derived.
+Do not relabel cycle_trace/transaction_trace or another required observation as a parameter.
+When a normative helper returns a passed field, directly assert result['passed'] with
+the required feature comment at that call site; merely storing/ignoring it is invalid.
+Accepted feature-comment syntax is exactly '# PROTOCOL ASSERTION [exact_feature_id]'
+for protocol/lifecycle checks or '# LLM-GENERATED OPERATION ASSERTION [exact_feature_id]'
+for residual operation checks. '# FEATURE ASSERTION [...]' is NOT an accepted spelling.
+Temporal stimulus must declare and consume a real schedule knob, such as wait_cycles,
+in a loop, ClockCycles wait, or reusable driver call. Unexecuted scenarios are
+stimulus gaps to report separately. A fixed delay plus only address parameters is not a parameterized
+schedule. Fix the branch metadata and source together when this diagnostic appears.
+Do not pass [] for a required observation. From capture_public_port_trace, cycle_trace
+is a flat exact-port dictionary list; the residual can derive accepted transaction
+records from those actual samples. For independent clocks use the required plural
+capture_protocol_event_traces and each binding's nested cycle/transaction records:
+sample['signals'][exact_port], not sample.get(exact_port, 0). Missing fields must fail.
+For forwarding contracts an independently preselected responder payload/error is a
+valid reference: compare the source response against that expectation AND the matching
+observed destination completion. Never compare a port value to itself, treat activity
+as payload correctness, or credit an unobserved required reset/transaction bin.
 An assertion wrapper must itself make an observable decision: a reliable pattern is
 ``ok, errors = checker(trace); assert ok, '; '.join(errors); return True`` and the
 reachable cocotb test must call ``assert wrapper(observed_trace) is True``. Returning
 a dict such as ``{{"passed": ok}}`` is not an assertion. Do not instead point the
 bundle at a lower-level checker whose return value the reachable test ignores. For
-coverage, the reachable test must similarly assert an exact declared bin and explicit
-nonempty/trigger evidence from the returned runtime sample.
+coverage, record only bins whose predicates match actual evidence. Missing hits
+are reported for stimulus improvement, not asserted as correctness failures.
 Use ``extension_worklist[].component_resolution`` as the exact reuse authority during
 repair, just as in first generation. Call every required reusable component through its
 listed ``call_contract`` and ``runtime_bindings``. If validator_error says the named
@@ -1427,6 +1871,11 @@ FROZEN INPUT AND REUSED GENERATION PLAN
     ) -> dict[str, Any]:
         """Validate and persist an already generated structured verifier result."""
 
+        # Check the explicit answer format before generated-monitor assembly can
+        # obscure a missing assessment with unrelated downstream diagnostics.
+        self.last_generated_result = copy.deepcopy(dict(result))
+        assessment_report = self._z3_assessment_report(result, context)
+        self._validate_tool_imports(result)
         result = self._with_contract_generated_blocks(result, context)
         try:
             result = synchronize_test_coverage_metadata(result)
@@ -1436,7 +1885,8 @@ FROZEN INPUT AND REUSED GENERATION PLAN
         # continue from this normalized candidate, not stale duplicate metadata.
         self.last_generated_result = copy.deepcopy(result)
         self._validate_context(context)
-        self._validate_prepared_result(result=result, context=context)
+        review_notes: list[str] = []
+        self._validate_prepared_result(result=result, context=context, review_notes=review_notes)
         reference_dir = root / "reference"
         tests_dir = root / "tests"
         verification_dir = root / "verification"
@@ -1496,13 +1946,15 @@ FROZEN INPUT AND REUSED GENERATION PLAN
                 ),
                 encoding="utf-8",
             )
+            combined_plan = merge_coverage_plans(
+                coverage_plan, operation_plan, build_extension_coverage_plan(extension_manifest))
+            combined_plan["requirements"] = {
+                key: context["verification_policy"].get(key, default)
+                for key, default in (("randomized_transactions_minimum", 0),
+                                     ("randomized_stimulus_enabled", True))}
             (verification_dir / "combined_coverage_plan.yaml").write_text(
                 yaml.safe_dump(
-                    merge_coverage_plans(
-                        coverage_plan,
-                        operation_plan,
-                        build_extension_coverage_plan(extension_manifest),
-                    ),
+                    combined_plan,
                     sort_keys=False,
                     default_flow_style=False,
                 ),
@@ -1510,6 +1962,13 @@ FROZEN INPUT AND REUSED GENERATION PLAN
             )
             (verification_dir / "verifier_result.json").write_text(
                 json.dumps(result, indent=2) + "\n", encoding="utf-8"
+            )
+            (verification_dir / "static_review_advisories.json").write_text(
+                json.dumps({'blocking': False, 'notes': list(dict.fromkeys(review_notes)),
+                    'semantic_quality': 'REQUIRES_REVIEW', 'coverage_closure_required': False}, indent=2) + '\n',
+                encoding='utf-8')
+            (verification_dir / "z3_assessment.json").write_text(
+                json.dumps(assessment_report, indent=2) + "\n", encoding="utf-8"
             )
         return result
 
@@ -1544,190 +2003,11 @@ FROZEN INPUT AND REUSED GENERATION PLAN
             "verification_context": dict(context),
         }
 
-    @staticmethod
-    def _validate_context(context: Mapping[str, Any]) -> None:
-        required = {"user_request", "verification_policy", "frozen_architecture", "provenance"}
-        missing = sorted(required - set(context))
-        if missing:
-            raise AgentRuntimeError(f"Verifier context missing required fields: {missing}")
-        provenance = context["provenance"]
-        if not isinstance(provenance, Mapping):
-            raise AgentRuntimeError("Verifier provenance must be a mapping")
-        if provenance.get("includes_generated_rtl") is not False:
-            raise AgentRuntimeError("Independent Verifier context must exclude generated RTL")
-        if provenance.get("includes_rtl_generator_output") is not False:
-            raise AgentRuntimeError("Independent Verifier context must exclude RTL Generator output")
-        frozen = context["frozen_architecture"]
-        if not isinstance(frozen, Mapping):
-            raise AgentRuntimeError("Verifier frozen_architecture must be a mapping")
-        needed = {"architecture_contract", "interface_contract", "module_manifest", "acceptance_criteria"}
-        missing_artifacts = sorted(needed - set(frozen))
-        if missing_artifacts:
-            raise AgentRuntimeError(f"Verifier context missing frozen artifacts: {missing_artifacts}")
-        extension_errors = validate_architect_extension_requests(
-            frozen["architecture_contract"], frozen["interface_contract"]
-        )
-        try:
-            role_extensions, semantic_extensions = interface_vocabulary_extensions(
-                frozen["architecture_contract"]
-            )
-        except ValueError:
-            role_extensions, semantic_extensions = {}, {}
-        role_errors = validate_interface_signal_roles(
-            frozen["interface_contract"], role_extensions=role_extensions
-        )
-        semantic_errors = validate_interface_semantics(
-            frozen["interface_contract"],
-            role_extensions=role_extensions,
-            semantic_class_extensions=semantic_extensions,
-        )
-        operation_errors = validate_architecture_operation_features(
-            frozen["architecture_contract"]
-        )
-        if role_errors or semantic_errors or operation_errors or extension_errors:
-            raise AgentRuntimeError(
-                "Verifier received an invalid taxonomy contract: "
-                + "; ".join(
-                    role_errors + semantic_errors + operation_errors + extension_errors
-                )
-            )
-
-    @staticmethod
-    def _normalize_owned_source_collections(
-        result: Mapping[str, Any],
-    ) -> dict[str, Any]:
-        """Route explicitly rooted Python files to their declared owner.
-
-        Structured model output occasionally puts ``tests/foo.py`` in
-        ``reference_files`` (or the inverse) even though the path itself is
-        unambiguous.  Treating that clerical envelope error as source-semantic
-        failure wastes every repair attempt because the source body is already
-        assigned to the correct root.  Bare filenames remain in their original
-        collection and all later safety/collision validation still applies.
-        """
-
-        normalized = copy.deepcopy(dict(result))
-        if normalized.get("status") != "VERIFICATION_READY":
-            return normalized
-        routed: dict[str, list[dict[str, Any]]] = {
-            "reference_files": [],
-            "test_files": [],
-        }
-        for field in ("reference_files", "test_files"):
-            for raw_item in normalized.get(field, []):
-                item = copy.deepcopy(dict(raw_item))
-                parts = Path(str(item.get("path", ""))).parts
-                destination = field
-                if len(parts) == 2 and parts[0] == "reference":
-                    destination = "reference_files"
-                elif len(parts) == 2 and parts[0] == "tests":
-                    destination = "test_files"
-                routed[destination].append(item)
-        normalized.update(routed)
-        return normalized
-
-    @staticmethod
-    def _safe_python_filename(raw: str, *, owned_root: str | None = None) -> str:
-        path = Path(str(raw))
-        if path.is_absolute() or ".." in path.parts:
-            raise AgentRuntimeError(f"Unsafe verification Python path: {raw!r}")
-        parts = path.parts
-        if len(parts) == 1:
-            filename = parts[0]
-        elif len(parts) == 2 and owned_root is not None and parts[0] == owned_root:
-            filename = parts[1]
-        else:
-            expected = f"{owned_root}/<file>.py" if owned_root else "<file>.py"
-            raise AgentRuntimeError(f"Verification Python path {raw!r} is outside its owned root; expected {expected}")
-        normalized = Path(filename)
-        if normalized.suffix != ".py" or normalized.name.startswith("."):
-            raise AgentRuntimeError(f"Invalid verification Python filename: {raw!r}")
-        return normalized.name
-
-    @staticmethod
-    def _canonical_test_module(raw: str) -> str:
-        """Normalize verifier plan references to a cocotb Python module stem.
-
-        Accepted forms include ``test_core``, ``test_core.py``,
-        ``tests/test_core.py``, ``tests.test_core``, and pytest-style selectors such
-        as ``tests/test_core.py::test_backpressure``. Cocotb's runner consumes test
-        *modules*, so any ``::...`` selector is intentionally reduced to its owning
-        module. The generated test file remains the authority for which cocotb tests
-        exist inside that module.
-        """
-
-        value = str(raw).strip()
-        if not value:
-            raise AgentRuntimeError("Empty verification test module reference")
-
-        if "::" in value:
-            module_part, selector = value.split("::", 1)
-            if not module_part.strip() or not selector.strip():
-                raise AgentRuntimeError(
-                    f"Malformed verification test selector: {raw!r}"
-                )
-            value = module_part.strip()
-
-        if value.startswith("tests."):
-            value = value[len("tests."):]
-
-        if "/" in value or "\\" in value:
-            value = value.replace("\\", "/")
-            filename = VerifierAgent._safe_python_filename(value, owned_root="tests")
-            value = Path(filename).stem
-        elif value.endswith(".py"):
-            if Path(value).name != value:
-                raise AgentRuntimeError(f"Unsafe verification test module reference: {raw!r}")
-            value = Path(value).stem
-
-        if not value.isidentifier():
-            raise AgentRuntimeError(
-                f"Verification test module reference {raw!r} is not a flat importable Python module"
-            )
-        return value
-
     @classmethod
     def _write_python(cls, target: Path, item: Mapping[str, Any], *, owned_root: str) -> None:
         filename = cls._safe_python_filename(str(item["path"]), owned_root=owned_root)
         content = str(item["content"])
         (target / filename).write_text(content if content.endswith("\n") else content + "\n", encoding="utf-8")
-
-    @classmethod
-    def _normalize_plan_test_modules(cls, plan: Mapping[str, Any]) -> None:
-        """Canonicalize test-module references before semantic validation/write.
-
-        ``test_modules`` itself must contain unique modules. Regression groups may
-        enumerate individual pytest-style selectors from the same generated file;
-        those collapse to a single owning cocotb module while preserving first-seen
-        order. Every group is constrained to declared ``test_modules``.
-        """
-
-        if not isinstance(plan, dict):
-            raise AgentRuntimeError("verification_plan must be a mutable mapping")
-
-        modules = [cls._canonical_test_module(item) for item in plan["test_modules"]]
-        if len(modules) != len(set(modules)):
-            raise AgentRuntimeError("verification_plan.test_modules contains duplicate module references")
-        plan["test_modules"] = modules
-        declared = set(modules)
-
-        groups = plan.get("regression_groups")
-        if not isinstance(groups, dict):
-            raise AgentRuntimeError("verification_plan.regression_groups must be a mapping")
-        for group_name in ("smoke", "targeted", "full"):
-            normalized: list[str] = []
-            seen: set[str] = set()
-            for item in groups[group_name]:
-                module = cls._canonical_test_module(item)
-                if module not in seen:
-                    normalized.append(module)
-                    seen.add(module)
-            unknown = sorted(seen - declared)
-            if unknown:
-                raise AgentRuntimeError(
-                    f"verification_plan.regression_groups.{group_name} references undeclared test modules: {unknown}"
-                )
-            groups[group_name] = normalized
 
     @classmethod
     def _validate_result(cls, *, result: Mapping[str, Any], context: Mapping[str, Any]) -> None:
@@ -1736,1047 +2016,9 @@ FROZEN INPUT AND REUSED GENERATION PLAN
             context=context,
         )
 
-    @classmethod
-    def _validate_prepared_result(
-        cls, *, result: Mapping[str, Any], context: Mapping[str, Any]
-    ) -> None:
-        status = result["status"]
-        references = list(result["reference_files"])
-        tests = list(result["test_files"])
-        plan = result["verification_plan"]
-        operation_coverage = list(result["operation_coverage"])
-        conflict = result["architecture_conflict"]
-        manifest = context["frozen_architecture"]["module_manifest"]
-        top = str(manifest["top"])
-        module_names = {str(item["name"]) for item in manifest["modules"]}
-
-        if status == "ARCHITECTURE_CONFLICT":
-            if references or tests:
-                raise AgentRuntimeError("ARCHITECTURE_CONFLICT must not emit verification Python files")
-            if not isinstance(conflict, Mapping):
-                raise AgentRuntimeError("ARCHITECTURE_CONFLICT requires structured conflict details")
-            self_invalidating = " ".join(
-                str(conflict.get(field, "")).lower()
-                for field in ("category", "issue", "evidence", "requested_architect_decision")
-            )
-            conflict_category = re.sub(
-                r"[^a-z0-9]+",
-                "_",
-                str(conflict.get("category", "")).strip().lower(),
-            ).strip("_")
-            if conflict_category == "missing_observation_binding" and any(
-                phrase in self_invalidating
-                for phrase in (
-                    "required_observations",
-                    "transaction_trace",
-                    "cycle_trace",
-                    "observation binding",
-                )
-            ):
-                raise AgentRuntimeError(
-                    "Verifier ARCHITECTURE_CONFLICT asks Architect to define a Python "
-                    "trace schema for required_observations. Observation names and "
-                    "observable semantics come from the frozen request, but the "
-                    "Verifier owns the local record shape: derive transaction_trace "
-                    "and cycle_trace directly from the declared DUT signals and clock "
-                    "edges, bind those runtime objects in feature_extensions, and "
-                    "continue generation without changing the hardware contract."
-                )
-            if conflict_category == "missing_executable_contract_artifacts" or any(
-                phrase in self_invalidating
-                for phrase in (
-                    "verifier source skeleton",
-                    "helper insertion contract",
-                    "pipeline-generated code shape",
-                    "metadata-only extension manifest",
-                )
-            ):
-                raise AgentRuntimeError(
-                    "Verifier ARCHITECTURE_CONFLICT asks Architect for a Verifier "
-                    "source skeleton or pipeline helper implementation. On initial "
-                    "generation the Verifier must author complete independent Python "
-                    "files from the frozen observable contract; verifier_tool installs "
-                    "its generated monitor/helper block afterward. Follow the documented "
-                    "helper call signatures only when the contract's verification scope "
-                    "requires them, and continue without changing the architecture."
-                )
-            if conflict_category == "coverage_contract_conflict" and any(
-                phrase in self_invalidating
-                for phrase in (
-                    "required_reachable",
-                    "inapplicable",
-                    "diagnostic-only",
-                    "all listed bins",
-                    "obligation fulfillment",
-                )
-            ):
-                raise AgentRuntimeError(
-                    "Verifier ARCHITECTURE_CONFLICT asks Architect to choose how "
-                    "deterministic coverage applicability is interpreted. The plan "
-                    "is authoritative: only bins with required=true "
-                    "(required_reachable) enter the required denominator. "
-                    "inapplicable, proven_unreachable, and diagnostic-only bins are "
-                    "not stimulus targets and do not become known verification gaps. "
-                    "Implement and target the required bins and continue without "
-                    "changing the frozen architecture."
-                )
-            if conflict_category in {
-                "coverage_contract_inconsistency",
-                "coverage_contract_contradiction",
-            } and any(
-                phrase in self_invalidating
-                for phrase in (
-                    "single_beat",
-                    "4k-boundary",
-                    "write-channel ordering",
-                    "write channel order",
-                    "write_channel_order",
-                    "address_first",
-                    "data_first",
-                    "awready",
-                    "wready",
-                    "sideband nonzero",
-                    "fixed-value constraints",
-                )
-            ):
-                raise AgentRuntimeError(
-                    "Verifier ARCHITECTURE_CONFLICT incorrectly treats constrained "
-                    "AXI behavior as unreachable coverage. A single-beat transfer "
-                    "can end before or exactly at a 4-KiB boundary by choosing its "
-                    "legal start address and size. Independent AWREADY/WREADY "
-                    "schedules control address-first, data-first, and same-cycle "
-                    "handshake order even when DUT valids are concurrent. A fixed "
-                    "sideband value satisfies its declared zero/nonzero partition; "
-                    "fixed and nonzero are not contradictory. Follow the resolved "
-                    "required bins and continue without changing the contract."
-                )
-            if conflict_category == "missing_contract_bindings" and any(
-                phrase in self_invalidating
-                for phrase in (
-                    "required obligation id",
-                    "reduced required-id manifest",
-                    "helper binding objects",
-                    "channel binding maps",
-                    "verifier-owned derivation",
-                )
-            ):
-                raise AgentRuntimeError(
-                    "Verifier ARCHITECTURE_CONFLICT asks Architect for coverage-ID "
-                    "or helper binding artifacts already supplied by verifier_tool. "
-                    "Copy coverage_obligation_ids_to_declare exactly; target bins "
-                    "only for obligation_ids_with_required_bins. The frozen "
-                    "interface channel/signal taxonomy is the binding authority. "
-                    "Call only required_reuse_component_ids through their supplied "
-                    "call_contract; when that list is empty, author contract-local "
-                    "code against exact DUT signals and request no hidden map."
-                )
-            if conflict_category == "contract_integration_conflict" and any(
-                phrase in self_invalidating
-                for phrase in (
-                    "operation_stimulus_ledger_required=false",
-                    "operation stimulus ledger",
-                    "standalone cocotb tests",
-                    "pipeline callback api",
-                    "extension test attachment contract",
-                )
-            ):
-                raise AgentRuntimeError(
-                    "Verifier ARCHITECTURE_CONFLICT incorrectly applies an "
-                    "operation-domain scope flag to a protocol/lifecycle extension. "
-                    "operation_stimulus_ledger_required=false and "
-                    "operation_coverage_required=false disable only operation-domain "
-                    "artifacts. Author a reachable standalone cocotb test for the "
-                    "extension against the frozen DUT signals. Pipeline-managed "
-                    "components stay automatic and need neither a manual call nor a "
-                    "new Architect callback/attachment contract."
-                )
-            if conflict_category == "contract_rule_conflict" and (
-                "no operations" in self_invalidating
-                or "operations is empty" in self_invalidating
-                or "operations are empty" in self_invalidating
-            ) and any(
-                phrase in self_invalidating
-                for phrase in (
-                    "operation_coverage_required=false",
-                    "operation_stimulus_ledger_required=false",
-                    "checked-stimulus",
-                    "operation linkage",
-                )
-            ):
-                raise AgentRuntimeError(
-                    "Verifier ARCHITECTURE_CONFLICT mistakes a vacuous/no-operation "
-                    "requirement for a contract contradiction. With no frozen "
-                    "operations and both operation scope flags false, return an empty "
-                    "operation_coverage list and create no operation points. Protocol/"
-                    "lifecycle tests still record audited real traffic through "
-                    "_contract_record_checked_stimulus with operations=(), which "
-                    "creates no operation linkage and needs no Architect decision."
-                )
-            if conflict_category == "missing_observable_contract_detail" and (
-                any(
-                    phrase in self_invalidating
-                    for phrase in (
-                        "already-registered response",
-                        "flush-only",
-                        "abort-edge",
-                    )
-                )
-                or any(
-                    phrase in self_invalidating
-                    for phrase in (
-                        "guarantee required",
-                        "bins are forceable",
-                        "dut-controlled stall",
-                        "force/identify the required",
-                    )
-                )
-            ):
-                raise AgentRuntimeError(
-                    "Verifier ARCHITECTURE_CONFLICT treats observable temporal "
-                    "history or coverage controllability as missing architecture. "
-                    "When both bridge boundaries are declared, distinguish an "
-                    "already-registered response from a new response on an abort "
-                    "edge by tracking prior-cycle upstream handshakes and current "
-                    "downstream response visibility. For required output-side "
-                    "address/outstanding bins, derive legal upstream inputs from "
-                    "the frozen mapping and delay driven downstream responses to "
-                    "create outstanding work. A DUT that then refuses the required "
-                    "observable scenario produces a coverage failure; Architect "
-                    "does not guarantee that the implementation will pass its test."
-                )
-            verifier_process_conflict = conflict_category in {
-                "capacity",
-                "coverage_contract_conflict",
-                "coverage_contract_inconsistency",
-                "missing_contract_bindings",
-                "missing_executable_contract_artifacts",
-                "missing_observation_binding",
-                "missing_previous_artifact_for_targeted_correction",
-                "process_scope",
-                "response_capacity",
-                "tooling_contract_gap",
-                "verifier_api_gap",
-                "verifier_delivery_failure",
-            } or any(phrase in self_invalidating for phrase in (
-                "response transport budget",
-                "response budget",
-                "split delivery",
-                "split the delivery",
-                "deliver in multiple turns",
-                "multiple response turns",
-                "generation capacity",
-                "generation limit",
-                "artifact delivery",
-                "verifier_tool automatic_reuse",
-                "verifier_tool api",
-                "callable api contract",
-                "missing previous artifact",
-            ))
-            if any(phrase in self_invalidating for phrase in (
-                "statements agree", "these statements agree", "no contradiction exists",
-                "no conflict exists", "no conflict actually exists", "no ambiguity exists",
-                "no architectural decision", "withdraw escalation",
-                "regenerate verification instead of escalating",
-                "output capacity", "response capacity", "token limit",
-                "cannot be completed within this response",
-                "verifier_delivery_failure", "artifacts could not be represented",
-                "contract itself is consistent",
-            )) or verifier_process_conflict or (
-                (decision := str(conflict.get("requested_architect_decision", "")).strip().lower())
-                in {"none", "none."} or decision.startswith(("none;", "none,"))
-            ):
-                raise AgentRuntimeError(
-                    "Verifier ARCHITECTURE_CONFLICT invalidates itself by concluding "
-                    "that the contract agrees, needs no Architect decision, or only "
-                    "encountered a Verifier-owned response-capacity problem"
-                )
-            if any(phrase in self_invalidating for phrase in (
-                "previous_content", "prior test file content", "prior source",
-                "planned_file", "planned file",
-            )) and any(
-                phrase in self_invalidating
-                for phrase in ("truncat", "incomplete", "not available")
-            ):
-                raise AgentRuntimeError(
-                    "Verifier ARCHITECTURE_CONFLICT escalates a defect in the Verifier's "
-                    "own prior generated output (previous_content reported as truncated "
-                    "or incomplete), not a frozen-contract question; Architect has no "
-                    "artifact that fixes this. Emit a fresh, complete replacement for "
-                    "the affected file(s) instead of escalating."
-                )
-            if any(phrase in self_invalidating for phrase in (
-                "input_evidence_mismatch",
-                "patch_context_mismatch",
-                "artifact_mismatch",
-                "actual current file snapshot",
-                "exact current on-disk artifact",
-                "precise validator-flagged region",
-                "updated findings",
-                "patch_validation_error",
-            )):
-                raise AgentRuntimeError(
-                    "Verifier ARCHITECTURE_CONFLICT describes a Verifier patch/input/"
-                    "validator evidence mismatch, not an unresolved frozen hardware "
-                    "semantic. Architect cannot provide or repair Verifier-owned file "
-                    "snapshots. Continue from previous_verifier_output and correct only "
-                    "the remaining deterministic findings."
-                )
-            if "operation_sampling_bindings" in self_invalidating or "operation sampling bindings" in self_invalidating:
-                raise AgentRuntimeError(
-                    "OPERATION_SAMPLING_BINDINGS is never a frozen architecture artifact "
-                    "and Architect never supplies it: it is a module-level literal list "
-                    "that the Verifier itself declares in its own test file content, "
-                    "binding each operation coverage point already in operation_coverage "
-                    "to a reusable template or custom observer. A missing or invalid "
-                    "entry is always a Verifier defect to fix directly, never an "
-                    "architecture conflict to escalate."
-                )
-            if any(phrase in self_invalidating for phrase in (
-                "operation obligation id",
-                "operation-obligation id",
-                "operation coverage id namespace",
-                "operation-obligation id namespace",
-                "authoritative operation-obligation",
-                "verifier-defined operation id namespace",
-            )):
-                raise AgentRuntimeError(
-                    "Operation coverage obligation IDs are generated by the deterministic "
-                    "Verifier taxonomy from the frozen operation metadata; they are not "
-                    "an Architect-owned interface namespace. Copy the exact IDs supplied "
-                    "in the current operation_coverage/coverage findings and correct the "
-                    "Verifier files locally instead of escalating an architecture conflict."
-                )
-            unknown = sorted(set(conflict["affected_modules"]) - module_names)
-            if unknown:
-                raise AgentRuntimeError(
-                    f"Verifier conflict references undeclared modules: {unknown}; "
-                    f"affected_modules must use exact names from module_manifest.modules[].name, "
-                    f"never a test/reference file name. Declared modules are: {sorted(module_names)}"
-                )
-            return
-
-        if status != "VERIFICATION_READY":
-            raise AgentRuntimeError(f"Unknown verifier status: {status!r}")
-        if conflict is not None:
-            raise AgentRuntimeError("VERIFICATION_READY cannot also contain architecture_conflict")
-        if not references or not tests:
-            raise AgentRuntimeError("VERIFICATION_READY requires reference model and cocotb tests")
-        extension_errors = validate_verifier_extension_bundles(
-            context["frozen_architecture"]["architecture_contract"],
-            result.get("feature_extensions", []),
-            source_files=[*references, *tests],
-            interface=context["frozen_architecture"]["interface_contract"],
-            require_runtime_evidence=True,
-        )
-        if extension_errors:
-            raise AgentRuntimeError(
-                "Invalid Verifier feature extensions: " + "; ".join(extension_errors)
-            )
-        try:
-            extension_manifest = build_feature_extension_manifest(
-                context["frozen_architecture"]["architecture_contract"],
-                result.get("feature_extensions", []),
-                source_files=[*references, *tests],
-                interface=context["frozen_architecture"]["interface_contract"],
-            )
-            extension_coverage_plan = build_extension_coverage_plan(
-                extension_manifest
-            )
-        except (ValueError, TypeError, KeyError) as exc:
-            raise AgentRuntimeError(
-                f"Cannot compile required extension coverage: {exc}"
-            ) from exc
-        if str(plan["top_module"]) != top:
-            raise AgentRuntimeError(f"Verification plan top={plan['top_module']!r} does not match manifest top={top!r}")
-
-        reference_names: set[str] = set()
-        for item in references:
-            name = cls._safe_python_filename(str(item["path"]), owned_root="reference")
-            if name in reference_names:
-                raise AgentRuntimeError(f"Duplicate reference filename: {name}")
-            reference_names.add(name)
-            cls._validate_python_content(name, str(item["content"]), cocotb_required=False)
-
-        test_names: set[str] = set()
-        test_modules: set[str] = set()
-        test_contents: list[str] = []
-        implemented_obligations: set[str] = set()
-        minimum_randomized = int(
-            context.get("verification_policy", {}).get(
-                "randomized_transactions_minimum", 0
-            )
-        )
-        automatic_metadata = build_architect_operation_metadata(
-            context["frozen_architecture"]["architecture_contract"],
-            context["frozen_architecture"]["interface_contract"],
-        )
-        automatic_campaign_report = automatic_campaign_support(
-            automatic_metadata,
-            context["frozen_architecture"]["architecture_contract"],
-        )
-        # See _with_contract_generated_blocks: obligation bookkeeping stays
-        # gated on every operation qualifying (no mixed code-owned/LLM-owned
-        # mode yet), but embedding the executable campaign test is safe to
-        # relax to "at least one operation qualifies" -- the campaign's own
-        # per-operation loop skips whichever operations do not.
-        automatic_campaign_supported = bool(automatic_campaign_report["supported"])
-        any_operation_campaign_supported = bool(automatic_campaign_report["any_operation_supported"])
-        for test_index, item in enumerate(tests):
-            name = cls._safe_python_filename(str(item["path"]), owned_root="tests")
-            if name in test_names:
-                raise AgentRuntimeError(f"Duplicate test filename: {name}")
-            test_names.add(name)
-            test_modules.add(Path(name).stem)
-            if "full" not in set(item["regression_groups"]):
-                raise AgentRuntimeError(f"Initial verifier test file {name} must belong to full regression")
-            content = str(item["content"])
-            try:
-                validate_contract_generated_block(
-                    content,
-                    build_interface_coverage_plan(
-                        context["frozen_architecture"]["interface_contract"]
-                    ),
-                    context["frozen_architecture"]["architecture_contract"],
-                    include_automatic_campaign=(
-                        any_operation_campaign_supported and test_index == 0
-                    ),
-                    randomized_transactions_minimum=minimum_randomized,
-                )
-            except (SyntaxError, ValueError) as exc:
-                raise AgentRuntimeError(
-                    f"Generated test file {name} has invalid protocol instrumentation: {exc}"
-                ) from exc
-            cls._validate_python_content(name, content, cocotb_required=True)
-            raw_obligations = list(map(str, item["coverage_obligations"]))
-            if len(raw_obligations) != len(set(raw_obligations)):
-                raise AgentRuntimeError(
-                    f"Generated test file {name} coverage_obligations contains duplicates"
-                )
-            declared_obligations = set(raw_obligations)
-            code_obligations = cls._extract_coverage_obligations(name, content)
-            if declared_obligations != code_obligations:
-                difference = coverage_obligation_mapping_diff(
-                    declared_obligations, code_obligations
-                )
-                raise AgentRuntimeError(
-                    f"Generated test file {name} coverage_obligations must match its "
-                    "module-level COVERAGE_OBLIGATIONS constant; "
-                    f"missing_in_source_constant={difference['missing_in_source_constant']}, "
-                    f"unexpected_in_source_constant={difference['unexpected_in_source_constant']}. "
-                    "Update only the stale side so both preserve the frozen deterministic plan."
-                )
-            implemented_obligations.update(declared_obligations)
-            test_contents.append(content)
-
-        try:
-            operation_plan = operation_plan_for_tests(
-                operation_coverage, test_contents,
-                context["frozen_architecture"]["architecture_contract"],
-                context["frozen_architecture"]["interface_contract"],
-            )
-        except OperationSamplingError as exc:
-            raise AgentRuntimeError(f"Invalid operation sampling bindings: {exc}") from exc
-        operation_errors = validate_operation_coverage(
-            context["frozen_architecture"]["architecture_contract"],
-            effective_operation_coverage(operation_coverage, operation_plan),
-        )
-        operation_errors.extend(
-            validate_frozen_operation_scope(
-                context["frozen_architecture"]["architecture_contract"],
-                effective_operation_coverage(operation_coverage, operation_plan),
-            )
-        )
-        if operation_errors:
-            raise AgentRuntimeError(
-                "Invalid operation coverage: " + "; ".join(operation_errors)
-            )
-
-        cls._normalize_plan_test_modules(plan)
-        normalized_plan_modules = set(map(str, plan["test_modules"]))
-        if normalized_plan_modules != test_modules:
-            raise AgentRuntimeError(
-                "verification_plan.test_modules must reference exactly the generated test files"
-            )
-
-        policy = context["verification_policy"]
-        minimum_randomized = int(policy.get("randomized_transactions_minimum", 0))
-        if int(plan["randomized_test_count"]) < minimum_randomized:
-            raise AgentRuntimeError(
-                f"Verifier randomized_test_count={plan['randomized_test_count']} is below policy minimum {minimum_randomized}"
-            )
-        minimum_wall_timeout = int(policy.get("regression_wall_timeout_seconds_minimum", 1))
-        if int(plan["timeout_seconds"]) < minimum_wall_timeout:
-            raise AgentRuntimeError(
-                f"Verifier timeout_seconds={plan['timeout_seconds']} is below full-regression wall-clock policy minimum {minimum_wall_timeout}"
-            )
-        if set(map(str, plan["regression_groups"]["full"])) != test_modules:
-            raise AgentRuntimeError("Initial full regression group must contain every generated test module")
-
-        interface_plan = build_interface_coverage_plan(
-            context["frozen_architecture"]["interface_contract"]
-        )
-        deterministic_plan = merge_coverage_plans(
-            interface_plan,
-            operation_plan,
-            extension_coverage_plan,
-        )
-        required_obligations = {
-            str(item["id"]) for item in deterministic_plan["obligations"]
-        }
-        # Lifecycle/protocol/operation obligations that the automatic campaign
-        # actually drives are deliberately not assigned to LLM-authored
-        # COVERAGE_OBLIGATIONS bookkeeping -- per operation and, for a shared
-        # protocol channel, only when every operation on it qualifies (see
-        # code_owned_obligations_for_supported_operations's docstring for why
-        # a wrong attribution here fails loudly at simulation time rather
-        # than silently under-covering).
-        supported_operation_names = {
-            name
-            for name, info in automatic_campaign_report["operations"].items()
-            if info.get("known_scope_campaign_supported", info["supported"])
-        }
-        # Wider than supported_operation_names: an operation blocked only on
-        # arithmetic still gets real protocol/lifecycle traffic from
-        # _run_arithmetic_blocked_operation_smoke, so its own channel/
-        # command/status obligations close the same way a fully-supported
-        # operation's do (see code_owned_obligations_for_supported_operations's
-        # docstring). scope=="operation" obligations stay gated on the
-        # narrower set regardless -- only this widens.
-        protocol_lifecycle_ready_names = {
-            name
-            for name, info in automatic_campaign_report["operations"].items()
-            if info["protocol_lifecycle_supported"]
-        }
-        reset_signal = next(
-            (
-                str(item.get("name", ""))
-                for item in context["frozen_architecture"]["interface_contract"].get("signals", [])
-                if isinstance(item, dict) and item.get("role") == "reset"
-            ),
-            None,
-        )
-        code_owned_runtime_obligations = code_owned_obligations_for_supported_operations(
-            deterministic_plan["obligations"],
-            automatic_metadata,
-            supported_operation_names,
-            reset_signal_name=reset_signal,
-            protocol_lifecycle_ready_operations=protocol_lifecycle_ready_names,
-        )
-        operation_names = [
-            str(item["operation_name"]) for item in operation_coverage
-        ]
-        implemented_obligations = {
-            canonicalize_operation_obligation_claim(item, operation_names)
-            for item in implemented_obligations
-        }
-        implemented_obligations.update(code_owned_runtime_obligations)
-        missing_obligations = sorted(required_obligations - implemented_obligations)
-        unknown_obligations = sorted(implemented_obligations - required_obligations)
-        if missing_obligations or unknown_obligations:
-            raise AgentRuntimeError(
-                "Verifier coverage-obligation mapping does not match the deterministic "
-                f"plan; missing={missing_obligations}, unknown={unknown_obligations}. "
-                "The test artifact coverage_obligations list and its matching "
-                "module-level COVERAGE_OBLIGATIONS constant are already required to "
-                "be identical: add every missing ID to both and remove every unknown "
-                "ID from both. Do not alter the frozen deterministic plan."
-            )
-
-        if not automatic_campaign_supported:
-            try:
-                validate_verifier_authored_structure(
-                    test_contents,
-                    required_obligations,
-                    context["frozen_architecture"]["architecture_contract"],
-                    context["frozen_architecture"]["interface_contract"],
-                    randomized_transactions_minimum=minimum_randomized,
-                    code_owned_obligations=code_owned_runtime_obligations,
-                    support_sources=[
-                        str(item["content"])
-                        for item in result.get("reference_files", [])
-                    ],
-                )
-            except (SyntaxError, ValueError) as exc:
-                raise AgentRuntimeError(
-                    f"Verifier TB review structure is invalid: {exc}"
-                ) from exc
-
-        # Ready/valid correctness is temporal, not a property of Python loop
-        # nesting or variable spelling. The generated TB assertion checks the
-        # actual sampled valid/payload history during simulation instead.
-        cls._validate_cocotb_phase_safety(test_contents)
-        if not automatic_campaign_supported or result.get("feature_extensions"):
-            cls._validate_runtime_coverage_instrumentation(test_contents, context)
-        if not automatic_campaign_supported:
-            cls._validate_required_signal_coverage(test_contents, context)
-            cls._validate_operation_coverage_sampling(
-                test_contents, operation_coverage,
-            )
-
-    @staticmethod
-    def _validate_python_content(filename: str, content: str, *, cocotb_required: bool) -> None:
-        if not content.strip():
-            raise AgentRuntimeError(f"Generated Python file {filename} is empty")
-        if "```" in content:
-            raise AgentRuntimeError(f"Generated Python file {filename} contains Markdown fences")
-        normalized_content = content.lower()
-        placeholder_markers = (
-            "full source omitted",
-            "source omitted",
-            "implementation omitted",
-            "executable omitted",
-            "omitted here",
-            "placeholder removed",
-            "actual artifact generation",
-        )
-        if any(marker in normalized_content for marker in placeholder_markers):
-            raise AgentRuntimeError(
-                f"Generated Python file {filename} contains omitted/placeholder source"
-            )
-        try:
-            tree = ast.parse(content, filename=filename, mode="exec")
-        except SyntaxError as exc:
-            raise AgentRuntimeError(f"Generated Python file {filename} has syntax error: {exc.msg}") from exc
-
-        if cocotb_required and any(isinstance(node, ast.Raise) for node in tree.body):
-            raise AgentRuntimeError(
-                f"Generated test file {filename} contains a top-level raise instead of executable tests"
-            )
-
-        imported_cocotb = False
-        cocotb_module_aliases: set[str] = set()
-        local_checker_calls = _local_checker_run_calls(tree)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    root = alias.name.split(".", 1)[0]
-                    imported_cocotb = imported_cocotb or root == "cocotb"
-                    if root == "cocotb":
-                        cocotb_module_aliases.add(alias.asname or root)
-                    if root in _FORBIDDEN_IMPORT_ROOTS:
-                        raise AgentRuntimeError(f"Generated verification file {filename} imports forbidden capability {root}")
-            elif isinstance(node, ast.ImportFrom):
-                module = node.module or ""
-                root = module.split(".", 1)[0]
-                imported_cocotb = imported_cocotb or root == "cocotb"
-                if root in _FORBIDDEN_IMPORT_ROOTS:
-                    raise AgentRuntimeError(f"Generated verification file {filename} imports forbidden capability {root}")
-                if module == "cocotb.result" and any(alias.name == "SimTimeoutError" for alias in node.names):
-                    raise AgentRuntimeError(
-                        f"Generated test file {filename} uses obsolete cocotb 2.x API: import SimTimeoutError from cocotb.triggers, not cocotb.result"
-                    )
-            elif isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Name) and node.func.id in _FORBIDDEN_CALL_NAMES:
-                    raise AgentRuntimeError(f"Generated verification file {filename} calls forbidden capability {node.func.id}")
-                if isinstance(node.func, ast.Attribute) and node.func.attr in _FORBIDDEN_CALL_ATTRIBUTES and node not in local_checker_calls:
-                    raise AgentRuntimeError(f"Generated verification file {filename} calls forbidden capability {node.func.attr}")
-                if (
-                    isinstance(node.func, ast.Attribute)
-                    and isinstance(node.func.value, ast.Name)
-                    and node.func.value.id in cocotb_module_aliases
-                    and node.func.attr == "start"
-                ):
-                    raise AgentRuntimeError(
-                        f"Generated test file {filename} uses obsolete cocotb API cocotb.start(); use cocotb.start_soon()"
-                    )
-        if cocotb_required and not imported_cocotb:
-            raise AgentRuntimeError(f"Generated test file {filename} does not import cocotb")
-        if cocotb_required and not any(
-            isinstance(node, ast.AsyncFunctionDef)
-            and any(
-                isinstance(decorator, ast.Call)
-                and isinstance(decorator.func, ast.Attribute)
-                and isinstance(decorator.func.value, ast.Name)
-                and decorator.func.value.id in cocotb_module_aliases
-                and decorator.func.attr == "test"
-                for decorator in node.decorator_list
-            )
-            for node in tree.body
-        ):
-            raise AgentRuntimeError(
-                f"Generated test file {filename} contains no executable async "
-                "@cocotb.test() functions; imports, coverage declarations and "
-                "comments are not test bodies. Return complete executable source "
-                "now, not a description of future runtime delivery."
-            )
-
-    @staticmethod
-    def _extract_coverage_obligations(filename: str, content: str) -> set[str]:
-        """Read a literal module-level traceability declaration from generated tests."""
-        try:
-            return extract_literal_coverage_obligations(filename, content)
-        except (SyntaxError, ValueError) as exc:
-            raise AgentRuntimeError(str(exc)) from exc
-
-    @staticmethod
-    def _validate_runtime_coverage_instrumentation(
-        test_contents: list[str], context: Mapping[str, Any]
-    ) -> None:
-        """Require every cocotb test to run the generated TB snapshot monitor."""
-
-        clock_name = str(
-            context["frozen_architecture"]["interface_contract"].get("clock", "")
-        )
-        for content in test_contents:
-            tree = ast.parse(content, mode="exec")
-            imported = any(
-                isinstance(node, ast.ImportFrom)
-                and node.module == "multigent.verifier_tool"
-                and any(alias.name == "contract_coverage" for alias in node.names)
-                for node in tree.body
-            )
-            cocotb_tests = []
-            for node in ast.walk(tree):
-                if not isinstance(node, (ast.AsyncFunctionDef, ast.FunctionDef)):
-                    continue
-                cocotb_decorators = [
-                    decorator
-                    for decorator in node.decorator_list
-                    if (
-                    isinstance(decorator, ast.Call)
-                    and isinstance(decorator.func, ast.Attribute)
-                    and isinstance(decorator.func.value, ast.Name)
-                    and decorator.func.value.id in {"cocotb", "_contract_cocotb"}
-                    and decorator.func.attr == "test"
-                    )
-                ]
-                if not cocotb_decorators:
-                    continue
-                cocotb_tests.append(node.name)
-                keywords = {
-                    keyword.arg
-                    for keyword in cocotb_decorators[0].keywords
-                    if keyword.arg is not None
-                }
-                if not {"timeout_time", "timeout_unit"} <= keywords:
-                    raise AgentRuntimeError(
-                        f"Cocotb test {node.name} must declare timeout_time and "
-                        "timeout_unit in @cocotb.test()"
-                    )
-                coverage_decorators = [
-                    decorator
-                    for decorator in node.decorator_list
-                    if (
-                    isinstance(decorator, ast.Call)
-                    and isinstance(decorator.func, ast.Name)
-                    and decorator.func.id == "contract_coverage"
-                    )
-                ]
-                if not coverage_decorators:
-                    raise AgentRuntimeError(
-                        f"Cocotb test {node.name} must use @contract_coverage()"
-                    )
-                if len(coverage_decorators) != 1 or any(
-                    decorator.args or decorator.keywords
-                    for decorator in coverage_decorators
-                ):
-                    raise AgentRuntimeError(
-                        f"Cocotb test {node.name} must call @contract_coverage() "
-                        "with no positional or keyword arguments; coverage obligations "
-                        "are installed by the deterministic tool"
-                    )
-            if not cocotb_tests:
-                raise AgentRuntimeError(
-                    "Every generated test file must contain at least one @cocotb.test()"
-                )
-            if not imported:
-                raise AgentRuntimeError(
-                    "Generated cocotb tests must import contract_coverage from "
-                    "multigent.verifier_tool"
-                )
-            manual_monitor_calls = [
-                node
-                for node in ast.walk(tree)
-                if isinstance(node, ast.Call)
-                and (
-                    (
-                        isinstance(node.func, ast.Name)
-                        and node.func.id == "_contract_generated_monitor"
-                    )
-                    or (
-                        isinstance(node.func, ast.Attribute)
-                        and node.func.attr == "_contract_generated_monitor"
-                    )
-                )
-            ]
-            if manual_monitor_calls:
-                raise AgentRuntimeError(
-                    "Generated cocotb tests must not start _contract_generated_monitor "
-                    "manually; @contract_coverage() owns exactly one monitor and resets "
-                    "the per-test protocol/lifecycle/coverage state"
-                )
-            direct_clock_drives = {
-                target.value.attr
-                for assignment in ast.walk(tree)
-                if isinstance(assignment, (ast.Assign, ast.AnnAssign))
-                for target in (
-                    assignment.targets
-                    if isinstance(assignment, ast.Assign)
-                    else [assignment.target]
-                )
-                if isinstance(target, ast.Attribute)
-                and target.attr == "value"
-                and isinstance(target.value, ast.Attribute)
-                and isinstance(target.value.value, ast.Name)
-                and target.value.value.id == "dut"
-                and target.value.attr == clock_name
-            }
-            if direct_clock_drives:
-                raise AgentRuntimeError(
-                    f"Generated cocotb tests must run {clock_name} with a free-running "
-                    "cocotb Clock; direct test writes to the monitored clock can deadlock"
-                )
-
-    @staticmethod
-    def _validate_operation_coverage_sampling(
-        test_contents: list[str], operation_coverage: list[Mapping[str, Any]],
-    ) -> None:
-        """Require exact checked-job ledger hooks, not test-authored coverage values."""
-
-        required_operations = {str(item.get("operation_name")) for item in operation_coverage}
-        if not required_operations:
-            return
-        recorder_calls = 0
-        raw_recorder_calls = 0
-        checked_operations: set[str] = set()
-        sampled: set[str] = set()
-        unlinked_samples = 0
-        for content in test_contents:
-            tree = ast.parse(content, mode="exec")
-            for node in ast.walk(tree):
-                if (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Name)
-                    and node.func.id == "record_stimulus"
-                ):
-                    raw_recorder_calls += 1
-                if (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Name)
-                    and node.func.id == "_contract_record_checked_stimulus"
-                ):
-                    recorder_calls += 1
-                    operation_nodes = [
-                        keyword.value
-                        for keyword in node.keywords
-                        if keyword.arg == "operations"
-                    ]
-                    try:
-                        operations = ast.literal_eval(operation_nodes[0])
-                    except (IndexError, TypeError, ValueError, SyntaxError) as exc:
-                        raise AgentRuntimeError(
-                            "Every _contract_record_checked_stimulus call needs one "
-                            "literal operations tuple"
-                        ) from exc
-                    if (
-                        not isinstance(operations, (list, tuple))
-                        or not operations
-                        or not all(isinstance(item, str) for item in operations)
-                    ):
-                        raise AgentRuntimeError(
-                            "_contract_record_checked_stimulus operations must be a "
-                            "non-empty literal string tuple"
-                        )
-                    checked_operations.update(operations)
-                if not (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Name)
-                    and node.func.id == "sample_operation"
-                    and len(node.args) >= 3
-                    and isinstance(node.args[0], ast.Constant)
-                    and isinstance(node.args[0].value, str)
-                ):
-                    continue
-                has_stimulus_id = len(node.args) >= 4 or any(
-                    keyword.arg == "stimulus_id" for keyword in node.keywords
-                )
-                if not has_stimulus_id:
-                    unlinked_samples += 1
-                operation_name = node.args[0].value
-                sampled.add(operation_name)
-        if raw_recorder_calls:
-            raise AgentRuntimeError(
-                "Generated operation tests must use the code-inserted "
-                "_contract_record_checked_stimulus helper, not raw record_stimulus"
-            )
-        if recorder_calls == 0:
-            raise AgentRuntimeError(
-                "Generated operation tests must call "
-                "_contract_record_checked_stimulus so catalog operation assertions "
-                "run before stimulus evidence is persisted"
-            )
-        if unlinked_samples:
-            raise AgentRuntimeError(
-                "Every sample_operation call must reference the stimulus_id returned "
-                "by _contract_record_checked_stimulus as its fourth argument"
-            )
-        missing_checks = sorted(required_operations - checked_operations)
-        unknown_checks = sorted(checked_operations - required_operations)
-        if missing_checks or unknown_checks:
-            raise AgentRuntimeError(
-                "Catalog operation checks must name the exact contract operations; "
-                f"missing={missing_checks}, unknown={unknown_checks}"
-            )
-
-    @staticmethod
-    def _validate_cocotb_phase_safety(test_contents: list[str]) -> None:
-        """Do not mix DUT writes and ReadOnly waits in one coroutine.
-
-        A coroutine resumes in the simulator ReadOnly phase after ``await ReadOnly()``.
-        A loop that then returns to a DUT assignment fails at runtime before the next
-        edge. Keeping active drivers and ReadOnly monitors in separate coroutines is a
-        simple, statically enforceable discipline that prevents this class of failure.
-        """
-
-        for content in test_contents:
-            tree = ast.parse(content, mode="exec")
-            for function in (
-                node for node in ast.walk(tree) if isinstance(node, ast.AsyncFunctionDef)
-            ):
-                has_read_only_wait = any(
-                    isinstance(node, ast.Await)
-                    and isinstance(node.value, ast.Call)
-                    and (
-                        (
-                            isinstance(node.value.func, ast.Name)
-                            and node.value.func.id == "ReadOnly"
-                        )
-                        or (
-                            isinstance(node.value.func, ast.Attribute)
-                            and node.value.func.attr == "ReadOnly"
-                        )
-                    )
-                    for node in ast.walk(function)
-                )
-                if not has_read_only_wait:
-                    continue
-                writes_dut = any(
-                    isinstance(target, ast.Attribute)
-                    and target.attr == "value"
-                    and isinstance(target.value, ast.Attribute)
-                    and isinstance(target.value.value, ast.Name)
-                    and target.value.value.id == "dut"
-                    for assignment in ast.walk(function)
-                    if isinstance(assignment, (ast.Assign, ast.AnnAssign, ast.AugAssign))
-                    for target in (
-                        assignment.targets
-                        if isinstance(assignment, ast.Assign)
-                        else [assignment.target]
-                    )
-                )
-                if writes_dut:
-                    raise AgentRuntimeError(
-                        f"Generated cocotb coroutine {function.name} both drives DUT "
-                        "signals and awaits ReadOnly(); separate the active driver from "
-                        "ReadOnly monitoring to avoid writes during the ReadOnly phase. "
-                        "For a post-RisingEdge sample that must remain in this driving "
-                        "coroutine, replace ReadOnly() with a small Timer before reading; "
-                        "do not remove the settling wait and do not add another ReadOnly()"
-                    )
-
-    @staticmethod
-    def _dut_aliases(tree: ast.AST) -> set[str]:
-        """Recognize explicit DUT aliases, without guessing signal roles by name.
-
-        This is a presence check, not proof that a signal was exercised or checked.
-        Runtime coverage and assertions remain responsible for that evidence.
-        """
-
-        aliases = {"dut"}
-        functions = {
-            node.name: node for node in ast.walk(tree)
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
-        assignments = [
-            node for node in ast.walk(tree)
-            if isinstance(node, (ast.Assign, ast.AnnAssign))
-        ]
-        changed = True
-        while changed:
-            changed = False
-            for assignment in assignments:
-                value = assignment.value
-                if not isinstance(value, (ast.Name, ast.Attribute)):
-                    continue
-                if ast.unparse(value) not in aliases:
-                    continue
-                targets = (
-                    assignment.targets if isinstance(assignment, ast.Assign)
-                    else [assignment.target]
-                )
-                for target in targets:
-                    if isinstance(target, (ast.Name, ast.Attribute)):
-                        name = ast.unparse(target)
-                        if name not in aliases:
-                            aliases.add(name)
-                            changed = True
-            for call in (node for node in ast.walk(tree) if isinstance(node, ast.Call)):
-                if not isinstance(call.func, ast.Name) or call.func.id not in functions:
-                    continue
-                function = functions[call.func.id]
-                parameters = list(function.args.posonlyargs) + list(function.args.args)
-                for argument, parameter in zip(call.args, parameters):
-                    if isinstance(argument, (ast.Name, ast.Attribute)) and ast.unparse(argument) in aliases:
-                        if parameter.arg not in aliases:
-                            aliases.add(parameter.arg)
-                            changed = True
-                by_name = {parameter.arg: parameter for parameter in parameters}
-                for keyword in call.keywords:
-                    if keyword.arg not in by_name:
-                        continue
-                    if isinstance(keyword.value, (ast.Name, ast.Attribute)) and ast.unparse(keyword.value) in aliases:
-                        if keyword.arg not in aliases:
-                            aliases.add(keyword.arg)
-                            changed = True
-        return aliases
-
-    @classmethod
-    def _validate_required_signal_coverage(
-        cls, test_contents: list[str], context: Mapping[str, Any]
-    ) -> None:
-        interface = context["frozen_architecture"]["interface_contract"]
-        policy = context["verification_policy"]
-        signals = list(interface.get("signals", []))
-
-        referenced: set[str] = set()
-        for content in test_contents:
-            tree = ast.parse(content, mode="exec")
-            dut_aliases = cls._dut_aliases(tree)
-            for node in ast.walk(tree):
-                if (
-                    isinstance(node, ast.Attribute)
-                    and isinstance(node.value, (ast.Name, ast.Attribute))
-                    and ast.unparse(node.value) in dut_aliases
-                ):
-                    referenced.add(node.attr)
-                elif (
-                    isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Name)
-                    and node.func.id == "getattr"
-                    and len(node.args) >= 2
-                    and isinstance(node.args[0], (ast.Name, ast.Attribute))
-                    and ast.unparse(node.args[0]) in dut_aliases
-                    and isinstance(node.args[1], ast.Constant)
-                    and isinstance(node.args[1].value, str)
-                ):
-                    referenced.add(node.args[1].value)
-
-        required: set[str] = set()
-        if policy.get("require_completion_behavior_tests_when_defined"):
-            required |= signals_with_coverage_tags(signals, {"completion"})
-        if policy.get("require_error_behavior_tests_when_defined"):
-            required |= signals_with_coverage_tags(signals, {"error"})
-
-        missing = sorted(required - referenced)
-        if missing:
-            raise AgentRuntimeError(
-                "Verifier claims readiness without referencing required role-tagged completion/error signals: "
-                + ", ".join(missing)
-            )
-
     @staticmethod
     def _build_task(context: Mapping[str, Any]) -> str:
-        serialized = yaml.safe_dump(dict(context), sort_keys=False, default_flow_style=False)
+        serialized = yaml.safe_dump(verification_context_for_prompt(context), sort_keys=False, default_flow_style=False)
         signal_roles = render_signal_role_catalog()
         interface_semantics = render_interface_semantic_catalog()
         coverage_seed = yaml.safe_dump(
@@ -2801,6 +2043,16 @@ FROZEN INPUT AND REUSED GENERATION PLAN
             + render_operation_assertion_catalog()
         )
         sampling_catalog = render_operation_sampling_catalog()
+        architecture = context["frozen_architecture"]["architecture_contract"]
+        scope = architecture.get("verification_scope", {})
+        if (not architecture.get("operations")
+                and scope.get("operation_coverage_required") is False
+                and scope.get("operation_stimulus_ledger_required") is False):
+            # Normative operation APIs are irrelevant only when the frozen
+            # contract explicitly excludes that domain. Keep interface and
+            # residual component call contracts intact in both RAG arms.
+            operation_catalog = "Not applicable: frozen scope declares no operations."
+            sampling_catalog = "Not applicable: operation sampling is explicitly disabled."
         operation_metadata = build_architect_operation_metadata(
             context["frozen_architecture"]["architecture_contract"],
             context["frozen_architecture"]["interface_contract"],
@@ -2831,7 +2083,44 @@ FROZEN INPUT AND REUSED GENERATION PLAN
             sort_keys=False,
             default_flow_style=False,
         )
-        if campaign_support["supported"]:
+        from multigent.verifier_tool.extensions.authoring import extension_requests
+        residual_requests = extension_requests(
+            context["frozen_architecture"]["architecture_contract"]
+        )
+        if campaign_support["supported"] and residual_requests:
+            automatic_ownership_text = f"""
+CODE-OWNED BASE CAMPAIGN WITH EXPLICIT LLM-OWNED RESIDUALS
+--------------------------------------------------------
+- The known operation/interface/lifecycle subset has an executable code-owned
+  campaign. This does NOT mean the whole contract is supported: every request
+  in EXACT CONTRACT-LOCAL EXTENSION WORKLIST remains LLM-owned and mandatory.
+- Code installs its automatic campaign in the first test module. Keep its
+  literal COVERAGE_OBLIGATIONS = set() host and do not duplicate the known
+  operation oracle, built-in checkers, or known-scope vector/coverage campaign.
+- A host containing only that declaration is NOT a complete response for these
+  residuals. Implement every requested assertion, classifier and stimulus as
+  executable functions, and invoke them from a reachable @cocotb.test with
+  @contract_coverage(). Additional residual test modules are allowed; list all
+  executable modules in the regression plan. Metadata and helper names alone
+  are not implementations.
+- Independent residual tests start a Clock and initialize/reset the DUT before
+  traffic. Drive or delegate the command/operand/output traffic needed by the
+  residual through the supplied normative APIs and exact channel bindings.
+  Such residual activation is allowed and required; it is not forbidden
+  duplication of the separate known-scope campaign. Do not rely on a different
+  cocotb test's clock, traffic, state, or future monitor samples.
+- Observe public DUT signals concurrently before the specified trigger, require
+  actual trigger evidence, and use the frozen request's exact parameters and
+  coverage-bin names. Return and record classifications from observed evidence.
+  Reuse the worklist's components without weakening the residual semantics.
+- Copy the deterministic operation_coverage seed below; it covers only the
+  known computation. Residual extension coverage still belongs in its own
+  feature_extensions bundle and executed test.
+
+DETERMINISTIC CODE-OWNED OPERATION_COVERAGE SEED
+{code_owned_coverage_seed}
+"""
+        elif campaign_support["supported"]:
             automatic_ownership_text = f"""
 CODE-OWNED AUTOMATIC CAMPAIGN (OVERRIDES GENERAL MANUAL-TB RULES BELOW)
 ---------------------------------------------------------------------
@@ -3050,12 +2339,18 @@ OPERATIONS THAT COULD NOT BE COMPILED (DISTINCT FROM "FULLY BLOCKED" ABOVE)
                 for item in context["frozen_architecture"]["module_manifest"]["modules"]
             )
         ) or "none"
-        extension_authoring = render_extension_authoring_guide()
-        extension_worklist = render_requested_extension_worklist(
+        generation_options = VerifierGenerationOptions.from_context(context)
+        scope = context.get(SCOPE_KEY, {})
+        extension_authoring = render_extension_authoring_guide(rag_enabled=generation_options.rag_enabled)
+        extension_worklist = worklist_for_prompt(render_requested_extension_worklist(
             context["frozen_architecture"]["architecture_contract"],
             context["frozen_architecture"]["interface_contract"],
-        )
+            rag_enabled=generation_options.rag_enabled,
+            domains=(scope["domain"],) if scope else None,
+        ))
         return f"""Create an independent executable verification environment for the frozen hardware contract.
+
+{VerifierAgent._assertion_prompt_guidance(context)}
 
 {automatic_ownership_text}
 
@@ -3251,6 +2546,31 @@ OUTPUT RULES
 3. verification_plan.test_modules and regression_groups identify generated cocotb
    Python modules. Bare module names are preferred. If a pytest-style ``::test``
    selector is emitted, the runtime canonicalizes it to its owning cocotb module.
+   Every test_files entry is an executable cocotb test module, included in this
+   plan. Put shared utility/driver/checker functions with no cocotb test entrypoint
+   in reference_files, alongside the reference model; import them from reference.
+   A utility-only reference file needs no COVERAGE_OBLIGATIONS declaration.
+   Use tests/test_<feature>.py for executable tests,
+   reference/<feature>_common.py for shared helpers, and
+   reference/<feature>_reference.py for the independent numerical model.
+   Replace <feature> with a valid Python identifier; in a domain-scoped task use
+   test_<domain>_<feature>.py, <domain>_<feature>_common.py and
+   <domain>_<feature>_reference.py.
+   For example, import a shared helper with
+   ``from reference.filter_common import drive_inputs`` and list only
+   ``test_filter`` in test_modules/full. Reference/common files must not register
+   @cocotb.test entrypoints. Their syntax, imports, capability restrictions and
+   reachable extension implementations are still checked; only test-specific
+   coverage declarations and test registration requirements are excluded.
+   A name ending in _common.py does not exempt executable tests from checks.
+   Pass required values/callbacks explicitly into shared helpers. Tool-generated
+   names in a test module are not automatically globals of a reference module;
+   do not import the test module back into its helper or assume such injection.
+   Keep custom sampling observers named by OPERATION_SAMPLING_BINDINGS, and
+   their pure observer helpers, as local synchronous definitions in the owning
+   test module: the observer API inspects those local bodies. This is an explicit
+   API requirement, not an ordinary shared driver/checker helper. Do not move
+   an observer into reference_files or replace it with an imported alias.
 4. Full regression contains every generated test module and meets the randomized
    transaction minimum with a deterministic seed.
 5. verification_plan.timeout_seconds is the wall-clock budget for the whole
@@ -3355,7 +2675,8 @@ OUTPUT RULES
     predicates: one arg for comparisons, two for between/modulo, one or more for
     one_of, and an empty array for truthy/falsy. Every bin must be reachable by at
     least one legal concrete transaction under the frozen contract and the test
-    suite must intentionally generate it. Never create placeholder, inapplicable,
+    suite should target it, but missing hits alone do not invalidate a correct
+    assertion or meaningful coverage definition. Never create placeholder, inapplicable,
     impossible, or deliberately unsampled bins. Catalog starter-bin labels are
     examples, not a checklist: do not copy a starter bin merely because it appears
     in the catalog. When a mandatory baseline concept is fixed rather than
@@ -3372,26 +2693,29 @@ OUTPUT RULES
     semantics expose an important feature absent from the optional pool, retain the
     Architect extension and design an equivalent explicit check rather than dropping
     it.
-    Before returning source, ensure each exact required stall-duration bin has a
-    directed witness, including a one-cycle stall; randomized ready deassertion is
-    not proof that valid overlapped it for the required duration.
+    Self-check each predicate's legal positive and near-miss witnesses. Keep this
+    feasibility evidence separate from runtime hits; randomized ready deassertion
+    is not proof that valid overlapped it for the required duration. Do not add
+    runtime assertions requiring a particular bin to be hit.
 14. Do not import or call ``sample_operation`` or raw ``record_stimulus``; the
     generated wrapper owns both ledger operations. After each real accelerator job has
     completed, and before moving to the next job, call the helper inserted by code:
     ``stimulus_id = _contract_record_checked_stimulus(
     "directed" | "randomized",
-    {{<all submitted input operands/configuration>: ...}},
-    {{<complete independently expected external transaction>: ...}},
-    {{<complete actually observed external transaction>: ...}},
+    {{<exact input data_object name>: <accepted logical input values>, ...}},
+    {{<exact output data_object name>: <independent golden logical values>, ...}},
+    {{<exact output data_object name>: <actually observed logical values>, ...}},
     operations=("<exact contract operation name>", ...),
     label="<useful case name>")``.
     If the frozen contract declares zero operations and explicitly disables both
     operation coverage and the operation stimulus ledger, use ``operations=()``.
     The wrapper then records only the executed protocol/lifecycle scenario for
     stimulus-intent auditability and creates no operation sample or linkage.
-    Expected and observed must have the same complete structure, including accepted
-    input streams/counts when relevant, transferred output values in contract order,
-    framing, completion count, and error/status events. The code-owned wrapper
+    For functional jobs, expected and observed contain ONLY the complete output
+    data objects with identical structure and exact frozen names; inputs belong
+    only in stimulus. Do not copy accepted inputs, status, frame counts or labels
+    into expected/observed. Check framing, completion, status and counts in their
+    dedicated assertions, outside numerical equality. The code-owned wrapper
     performs the taxonomy-feature comparison before it records anything. The three
     mappings must be JSON-serializable and contain concrete values used or observed
     for that checked job; do not store only category labels, seeds, or coverage
@@ -3436,6 +2760,20 @@ OUTPUT RULES
     are intentionally not included in the prompt; use the existing generator source,
     seed/count metadata, and summarized operation-field distributions. Never edit hit
     counts or claim a hit without DUT traffic.
+    Recheck each unhit predicate for a contract-legal witness. Trust a Z3
+    OperationSolverDAG.generate() witness confirmed by independent concrete
+    replay as reachability evidence, not as an observed hit. Register it with
+    record_operation_solver_result(operation_name, point_id, bin_name, result)
+    from multigent.verifier_tool inside the active @contract_coverage test;
+    the result must be the actual SolverTargetResult. If it remains unhit,
+    investigate encoding, accepted transfers, ordering, reset/job association
+    and sampling rather than declaring the SAT target impossible. For other
+    cases, derive legal stimulus and refine it using the actual simulation
+    results. Subset UNSAT, unknown and timeout do not prove unreachability.
+    Prefer stimulus changes first. If contract and runtime evidence demonstrate
+    a coverage, observer, checker or golden-model defect, repair that Verifier-owned
+    code too and explain the evidence. Preserve required semantics and scenarios;
+    never weaken an obligation or alter expected results merely to match the DUT.
 16. Collect the selected taxonomy family's behavioral evidence for the code-owned
     comparison, not merely coverage labels. Count actual accepted operands and
     outputs; producer loop counts alone cannot detect forbidden-phase or extra input
@@ -3606,12 +2944,20 @@ def main() -> None:
     parser.add_argument("--architecture-dir", type=Path, default=WORKSPACE_ROOT / "architecture")
     parser.add_argument("--model", default=None)
     parser.add_argument("--api-mode", choices=["responses", "chat_completions"], default=None)
+    add_generation_arguments(parser)
+    parser.add_argument("--max-generation-calls", type=int, default=None,
+                        help="Bound structured generation requests; forces one transport attempt per request.")
     args = parser.parse_args()
     context = build_verification_context(
         user_request=args.request,
         architecture_dir=args.architecture_dir,
     )
-    result = VerifierAgent(model=args.model, api_mode=args.api_mode).run(context, run_id=args.run_id)
+    options = options_from_arguments(args)
+    agent = VerifierAgent(model=args.model, api_mode=args.api_mode,
+                          **options.as_dict(), max_generation_calls=args.max_generation_calls)
+    if args.max_generation_calls is not None:
+        agent.config = replace(agent.config, structured_attempts=1)
+    result = agent.run(context, run_id=args.run_id)
     print(json.dumps({
         "status": result["status"],
         "top_module": result["verification_plan"].get("top_module"),

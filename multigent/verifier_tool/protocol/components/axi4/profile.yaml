@@ -1,0 +1,52 @@
+standard: AMBA AXI4
+specification: ARM IHI 0022
+channels:
+  write_address:
+    required_fields: [addr, len, size, burst]
+    optional_fields: [id, lock, cache, prot, qos, region, user]
+  write_data:
+    required_fields: [data, strb, last]
+    optional_fields: [user]
+  write_response:
+    required_fields: [resp]
+    optional_fields: [id, user]
+  read_address:
+    required_fields: [addr, len, size, burst]
+    optional_fields: [id, lock, cache, prot, qos, region, user]
+  read_data:
+    required_fields: [data, resp, last]
+    optional_fields: [id, user]
+channel_sets:
+  write: [write_address, write_data, write_response]
+  read: [read_address, read_data]
+rules:
+  - standard_signal_widths
+  - valid_low_during_reset
+  - legal_burst_encoding
+  - legal_burst_length
+  - transfer_size_within_data_bus
+  - wrap_length_and_alignment
+  - no_4k_boundary_crossing
+  - write_last_matches_length
+  - read_last_matches_length
+  - write_strobe_within_active_lanes
+  - response_after_request
+  - response_id_matches_request
+  - write_address_and_data_are_independent
+  - exclusive_access_restrictions
+  - exclusive_response_consistency
+driver_invariants:
+  - response_order_preserved_per_id
+coverage:
+  - handshake_states
+  - stall_stability
+  - handshake_arrival_order
+  - axi4_burst_type
+  - axi4_burst_length
+  - axi4_transfer_size
+  - axi4_alignment
+  - axi4_4k_boundary
+  - axi4_write_strobe
+  - axi4_write_channel_order
+  - axi4_response_code
+  - axi4_outstanding_depth

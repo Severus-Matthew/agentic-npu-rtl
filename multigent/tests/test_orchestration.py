@@ -158,12 +158,14 @@ def test_tool_unavailable_is_not_mislabeled_as_rtl_failure() -> None:
     assert route_after_verification({"verification_status": "TOOL_UNAVAILABLE"}) == "tool_unavailable"
 
 
-def test_coverage_miss_routes_to_independent_verifier_repair() -> None:
+def test_coverage_report_failure_routes_to_debugger_unless_verifier_feedback_is_selected() -> None:
     state = {
         "verification_status": "COVERAGE_FAILURE",
         "verifier_revision": 0,
         "max_verifier_revisions": 2,
     }
+    assert route_after_verification(state) == "debugger"
+    state["simulation_feedback_mode"] = "verifier"
     assert route_after_verification(state) == "verification_repair"
 
 

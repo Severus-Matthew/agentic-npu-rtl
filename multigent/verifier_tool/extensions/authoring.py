@@ -8,7 +8,9 @@ new pool entry and never mutates verifier_tool source at runtime.
 from __future__ import annotations
 
 import ast
+import re
 from copy import deepcopy
+from dataclasses import dataclass
 from functools import lru_cache
 import json
 from pathlib import Path
@@ -16,6 +18,9 @@ from typing import Any, Mapping, Sequence
 
 import yaml
 from jsonschema import Draft202012Validator
+
+from .assertion_evidence import checks as _positive_assertion_checks
+from .assertion_evidence import Flow, required_bin, positive_witness, required_decision, required_field, guarded_result_bins
 
 
 ROOT = Path(__file__).parent
@@ -737,29 +742,175 @@ def _python_function_nodes(
     return result
 
 
+def _reads_parameter(value: ast.AST, parameters: set[str]) -> bool:
+    """Recognize transparent field reads, never arbitrary calls or literals."""
+    if isinstance(value, ast.Name):
+        return value.id in parameters
+    if isinstance(value, (ast.Subscript, ast.Attribute)):
+        return _reads_parameter(value.value, parameters)
+    return False
+
+
 def _assertion_has_observable_decision(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
+    functions: Mapping[str, ast.FunctionDef | ast.AsyncFunctionDef] | None = None,
+    visited: frozenset[str] = frozenset(),
+    failure_only: bool = False,
 ) -> bool:
-    return any(
-        isinstance(child, (ast.Assert, ast.Raise, ast.Compare, ast.BoolOp))
+    if any(
+        isinstance(child, (ast.Assert, ast.Raise) if failure_only
+                   else (ast.Assert, ast.Raise, ast.Compare, ast.BoolOp))
         for child in ast.walk(node)
-    )
+    ):
+        return True
+    # A transparent same-module wrapper can return a real helper's decision.
+    # Also recognize executed helpers that raise on failure. An ignored boolean
+    # decision is not a failure, unlike an assert/raise propagated by a helper.
+    # Follow calls with forwarded inputs, never unrelated helpers,
+    # unresolved imports or recursive cycles. This remains a structural check;
+    # simulation must establish the actual property and observation provenance.
+    inputs = {arg.arg for arg in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]}
+    seen = visited | {node.name}
+    for child in ast.walk(node):
+        call = child.value if isinstance(child, (ast.Return, ast.Expr)) else None
+        awaited = isinstance(call, ast.Await)
+        if awaited:
+            call = call.value
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name)):
+            continue
+        helper = (functions or {}).get(call.func.id)
+        values = [*call.args, *(keyword.value for keyword in call.keywords)]
+        if (helper is not None and helper.name not in seen
+                and (not isinstance(helper, ast.AsyncFunctionDef) or awaited)
+                and any(_reads_parameter(value, inputs) for value in values)
+                and _assertion_has_observable_decision(
+                    helper, functions, seen,
+                    failure_only=failure_only or isinstance(child, ast.Expr),
+                )):
+            return True
+    return False
+
+
+def _tautological_equalities(node: ast.FunctionDef | ast.AsyncFunctionDef) -> list[int]:
+    """Reject exact integer-observation self-equality, not prove the checker.
+
+    Only pure reads/int conversions qualify; do not conflate two side-effecting
+    calls or reject IEEE ``x != x`` NaN tests as vacuous.
+    """
+    def pure_read(value: ast.AST) -> bool:
+        if isinstance(value, (ast.Name, ast.Constant)):
+            return True
+        if isinstance(value, ast.Subscript):
+            return pure_read(value.value) and pure_read(value.slice)
+        return (isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+                and value.func.id in {"int", "bool"} and len(value.args) == 1
+                and not value.keywords and pure_read(value.args[0]))
+
+    return [child.lineno for child in ast.walk(node)
+            if isinstance(child, ast.Compare) and len(child.ops) == 1
+            and isinstance(child.ops[0], ast.Eq) and pure_read(child.left)
+            and ast.dump(child.left, include_attributes=False)
+            == ast.dump(child.comparators[0], include_attributes=False)]
 
 
 def _coverage_is_data_dependent(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
+    functions: Mapping[str, ast.FunctionDef | ast.AsyncFunctionDef] | None = None,
+    configuration_parameters: frozenset[str] = frozenset(),
+    visited: frozenset[str] = frozenset(),
 ) -> bool:
-    for child in ast.walk(node):
-        if not isinstance(child, ast.Return) or child.value is None:
-            continue
-        if any(
-            isinstance(descendant, (ast.Name, ast.Subscript, ast.Compare, ast.BoolOp, ast.Call))
-            for descendant in ast.walk(child.value)
-            if descendant is not child.value
-        ):
+    """Reject literal/aliased constant hits; retain measured guarded classifiers.
+
+    This is bounded structural dependency, not proof of the mathematical bin.
+    Runtime coverage still checks applicability and the actual declared hits.
+    """
+    parameters = {arg.arg for arg in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]}
+    parameters -= configuration_parameters
+    parents = {child: parent for parent in ast.walk(node) for child in ast.iter_child_nodes(parent)}
+
+    def dependent(value, before, seen=frozenset()):
+        if value is None or len(seen) > 24:
+            return False
+        if isinstance(value, ast.Name):
+            if value.id in seen:
+                return False
+            flow = Flow(node, before)
+            assigned = flow.single_definition(value.id)
+            if assigned is None and value.id in parameters:
+                return True
+            if assigned is not None and dependent(assigned, getattr(assigned, 'lineno', before), seen | {value.id}):
+                return True
+            if assigned is None:
+                if any(dependent(item, statement.lineno, seen | {value.id})
+                       for item, statement in flow.definitions.get(value.id, [])):
+                    return True
+                for loop in ast.walk(node):
+                    if (isinstance(loop, (ast.For, ast.AsyncFor))
+                            and loop.lineno < before <= getattr(loop, 'end_lineno', loop.lineno)
+                            and any(isinstance(part, ast.Name) and part.id == value.id for part in ast.walk(loop.target))
+                            and dependent(loop.iter, loop.lineno, seen | {value.id})):
+                        return True
+            # A measured predicate may latch a literal flag (``if sample:
+            # seen = True``), then classify the flag after the loop. Its value
+            # depends on the controlling observation, not on the literal RHS.
+            # When an unconditional later rebind dominates this use, inspect
+            # only that store so an overwritten flag cannot retain old credit.
+            for item, statement in flow.definitions.get(value.id, []):
+                if assigned is not None and item is not assigned:
+                    continue
+                current = statement
+                while current in parents:
+                    parent = parents[current]
+                    guard = (parent.test if isinstance(parent, ast.If)
+                             and (current in parent.body or current in parent.orelse)
+                             else parent.iter if isinstance(parent, (ast.For, ast.AsyncFor))
+                             and current in parent.body else None)
+                    if guard is not None and dependent(guard, parent.lineno, seen | {value.id}):
+                        return True
+                    current = parent
+            # A set of literal bin names is data-dependent only when insertion
+            # is guarded by observed data, not merely assigned to a local name.
+            for event in ast.walk(node):
+                is_collection_update = (isinstance(event, ast.Call)
+                    and isinstance(event.func, ast.Attribute)
+                    and isinstance(event.func.value, ast.Name) and event.func.value.id == value.id
+                    and event.func.attr in {'add', 'update', 'append', 'extend'})
+                is_counter_update = (isinstance(event, ast.AugAssign)
+                    and isinstance(event.target, ast.Name) and event.target.id == value.id)
+                if not ((is_collection_update or is_counter_update) and event.lineno < before):
+                    continue
+                if assigned is not None and event.lineno <= getattr(assigned, 'lineno', 0):
+                    continue
+                update_values = event.args if is_collection_update else [event.value]
+                if any(dependent(arg, event.lineno, seen | {value.id}) for arg in update_values):
+                    return True
+                current = event
+                while current in parents:
+                    parent = parents[current]
+                    guard = parent.test if isinstance(parent, ast.If) and current in parent.body else parent.iter if isinstance(parent, (ast.For, ast.AsyncFor)) and current in parent.body else None
+                    if guard is not None and dependent(guard, parent.lineno, seen | {value.id}):
+                        return True
+                    current = parent
+            return False
+        if isinstance(value, ast.Call) and isinstance(value.func, ast.Name):
+            helper = (functions or {}).get(value.func.id)
+            if helper is not None:
+                return (helper.name not in visited | {node.name}
+                        and any(dependent(arg, before, seen) for arg in [*value.args, *(k.value for k in value.keywords)])
+                        and _coverage_is_data_dependent(helper, functions,
+                            visited=visited | {node.name}))
+        return any(dependent(child, before, seen) for child in ast.iter_child_nodes(value))
+
+    for returned in (item for item in ast.walk(node) if isinstance(item, ast.Return)):
+        if dependent(returned.value, returned.lineno):
             return True
-        if isinstance(child.value, (ast.Name, ast.Subscript, ast.Compare, ast.BoolOp, ast.Call)):
-            return True
+        current = returned
+        while current in parents:
+            parent = parents[current]
+            guard = parent.test if isinstance(parent, ast.If) and current in parent.body else None
+            if guard is not None and dependent(guard, parent.lineno):
+                return True
+            current = parent
     return False
 
 
@@ -861,6 +1012,73 @@ def _temporal_stimulus_uses_schedule_parameter(
 ) -> bool:
     """Require a temporal stimulus bound to shape a loop/clock wait/driver call."""
 
+    # Follow unambiguous local aliases (including closure reads) such as
+    # wait_cycles = first_wait if index == 0 else second_wait. An overwritten
+    # variable is not evidence that its original parameter still shapes a wait.
+    assignments: dict[str, list[ast.AST]] = {}
+    for child in ast.walk(node):
+        if isinstance(child, (ast.Assign, ast.AnnAssign)):
+            targets = child.targets if isinstance(child, ast.Assign) else [child.target]
+            if len(targets) == 1 and isinstance(targets[0], ast.Name) and child.value is not None:
+                assignments.setdefault(targets[0].id, []).append(child.value)
+    schedule_names = set(parameters)
+    for _ in range(len(assignments)):
+        additions = {name for name, values in assignments.items() if len(values) == 1
+                     and any(isinstance(value, ast.Name) and value.id in schedule_names
+                             for value in ast.walk(values[0]))}
+        if additions <= schedule_names:
+            break
+        schedule_names.update(additions)
+
+    # A bounded responder may count observed access edges and choose ready=0/1
+    # with ``if elapsed < wait_cycles`` rather than ``range(wait_cycles)``.
+    # Recognize that real scheduling shape without accepting a parameter merely
+    # printed, compared, or used in two identical branches.
+    parents = {child: parent for parent in ast.walk(node) for child in ast.iter_child_nodes(parent)}
+    branch_schedule_names = schedule_names - set(assignments).intersection(parameters)
+
+    def port_writes(statements):
+        writes = {}
+        for statement in statements:
+            for item in ast.walk(statement):
+                if not isinstance(item, (ast.Assign, ast.AnnAssign)) or item.value is None:
+                    continue
+                targets = item.targets if isinstance(item, ast.Assign) else [item.target]
+                for target in targets:
+                    if (isinstance(target, ast.Attribute) and target.attr == "value"
+                            and isinstance(target.value, ast.Attribute)
+                            and isinstance(target.value.value, ast.Name) and target.value.value.id == "dut"):
+                        writes.setdefault(ast.dump(target), set()).add(ast.dump(item.value))
+        return writes
+
+    for condition in ast.walk(node):
+        if not isinstance(condition, ast.If):
+            continue
+        loaded = {n.id for n in ast.walk(condition.test) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+        if not loaded & branch_schedule_names:
+            continue
+        loop = parents.get(condition)
+        while loop is not None and not isinstance(loop, (ast.For, ast.AsyncFor, ast.While)):
+            loop = parents.get(loop)
+        if loop is None or not any(
+            isinstance(n, ast.Await) and isinstance(n.value, ast.Call)
+            and isinstance(n.value.func, ast.Name) and n.value.func.id in {"RisingEdge", "FallingEdge", "ClockCycles"}
+            for n in ast.walk(loop)
+        ):
+            continue
+        counters = {name for name in loaded - schedule_names
+                    if len(assignments.get(name, [])) == 1
+                    and isinstance(assignments[name][0], ast.Constant)
+                    and type(assignments[name][0].value) is int}
+        if not any(isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name)
+                   and n.target.id in counters and isinstance(n.op, ast.Add)
+                   and isinstance(n.value, ast.Constant) and type(n.value.value) is int and n.value.value > 0
+                   for n in ast.walk(loop)):
+            continue
+        yes, no = port_writes(condition.body), port_writes(condition.orelse)
+        if any(yes[name] != no[name] for name in yes.keys() & no.keys()):
+            return True
+
     for child in ast.walk(node):
         if isinstance(child, (ast.For, ast.AsyncFor)):
             loaded = {
@@ -868,7 +1086,7 @@ def _temporal_stimulus_uses_schedule_parameter(
                 for descendant in ast.walk(child.iter)
                 if isinstance(descendant, ast.Name) and isinstance(descendant.ctx, ast.Load)
             }
-            if loaded & parameters:
+            if loaded & schedule_names:
                 return True
         if not isinstance(child, ast.Call):
             continue
@@ -884,9 +1102,15 @@ def _temporal_stimulus_uses_schedule_parameter(
                 for descendant in ast.walk(value)
                 if isinstance(descendant, ast.Name) and isinstance(descendant.ctx, ast.Load)
             }
-            if loaded & parameters:
+            if loaded & schedule_names:
                 return True
     return False
+
+
+def _schedule_parameter_names(parameters: set[str]) -> set[str]:
+    """Separate tunable timing bounds from data or scenario selectors."""
+    markers = ("cycle", "latency", "duration", "deadline", "window", "gap", "stall", "delay", "wait")
+    return {name for name in parameters if any(marker in name.lower() for marker in markers)}
 
 
 def _request_requires_temporal_evidence(request: Mapping[str, Any]) -> bool:
@@ -898,21 +1122,26 @@ def _request_requires_temporal_evidence(request: Mapping[str, Any]) -> bool:
         str(value)
         for value in semantics.values()
     ).lower() if isinstance(semantics, Mapping) else ""
-    markers = (
-        "cycle", "latency", "duration", "deadline", "window", "gap",
-        "consecutive", "following sample", "until", "remains",
-    )
-    return any(marker in parameter_names or marker in semantic_text for marker in markers)
+    # An arithmetic window or the substring "cycle" in "lifecycle" is not a
+    # timing requirement. Keep real sampled ordering/duration requirements.
+    parameter_words = re.split(r"[^a-z0-9]+", parameter_names.replace("_", " "))
+    timing_words = {"cycle", "cycles", "latency", "duration", "deadline", "gap", "stall", "delay", "wait"}
+    return bool(timing_words.intersection(parameter_words)) or bool(re.search(
+        r"\b(?:cycles?|latency|duration|deadline|gap|consecutive|following sample|until|remains)\b",
+        semantic_text,
+    ))
 
 
 def _function_has_temporal_state(
     node: ast.FunctionDef | ast.AsyncFunctionDef,
+    sources: Mapping[str, str] | None = None,
+    configuration_parameters: frozenset[str] = frozenset(),
 ) -> bool:
     """Recognize a local monitor/trace implementation rather than one snapshot."""
 
     temporal_call_markers = (
         "cycle", "sample", "trace", "history", "monitor", "tracker",
-        "stall", "count", "collect", "schedule",
+        "stall", "count", "collect", "schedule", "epoch",
     )
     for child in ast.walk(node):
         if isinstance(
@@ -935,6 +1164,33 @@ def _function_has_temporal_state(
             ).lower()
             if any(marker in called for marker in temporal_call_markers):
                 return True
+    if sources:
+        definitions = {}
+        for source in sources.values():
+            for item in ast.parse(source).body:
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    definitions.setdefault(item.name, []).append(item)
+
+        def delegated(function, roots, visited):
+            for item in ast.walk(function):
+                iterator = item.iter if isinstance(item, (ast.For, ast.AsyncFor, ast.comprehension)) else None
+                if iterator is not None and any(isinstance(n, ast.Name) and n.id in roots for n in ast.walk(iterator)):
+                    return True
+                if not (isinstance(item, ast.Call) and isinstance(item.func, ast.Name)
+                        and item.func.id not in visited and len(definitions.get(item.func.id, [])) == 1):
+                    continue
+                helper = definitions[item.func.id][0]
+                parameters = [*helper.args.posonlyargs, *helper.args.args]
+                supplied = {parameter.arg: value for parameter, value in zip(parameters, item.args)}
+                supplied.update({k.arg: k.value for k in item.keywords if k.arg is not None})
+                forwarded = {name for name, value in supplied.items() if _reads_parameter(value, roots)}
+                if forwarded and delegated(helper, forwarded, visited | {item.func.id}):
+                    return True
+            return False
+
+        observed = {a.arg for a in [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]} - configuration_parameters - {"dut"}
+        if delegated(node, observed, {node.name}):
+            return True
     return False
 
 
@@ -1000,7 +1256,24 @@ def _coverage_handles_declared_bins(
         for child in ast.walk(visible)
         if isinstance(child, ast.Constant) and isinstance(child.value, str)
     }
-    return sorted(set(map(str, bin_names)) - visible_strings)
+    # Formatting a measured bin index is ordinary Python. Recognize the possible
+    # names without evaluating generated expressions; runtime recording still
+    # enforces exact declared names and requires every bin to be witnessed.
+    patterns = []
+    for visible in visible_nodes:
+        for child in ast.walk(visible):
+            if not isinstance(child, ast.JoinedStr):
+                continue
+            literals = [part.value for part in child.values
+                        if isinstance(part, ast.Constant) and isinstance(part.value, str)]
+            if not any(literals):
+                continue
+            patterns.append("".join(
+                re.escape(part.value) if isinstance(part, ast.Constant) and isinstance(part.value, str)
+                else ".+" for part in child.values
+            ))
+    return sorted(name for name in set(map(str, bin_names)) - visible_strings
+                  if not any(re.fullmatch(pattern, name) for pattern in patterns))
 
 
 def _coverage_consumer_asserts_named_bin(
@@ -1010,31 +1283,21 @@ def _coverage_consumer_asserts_named_bin(
     """Require a reachable test to demand evidence for a declared positive bin."""
 
     expected = set(map(str, bin_names))
-    for _, function, parents in calls:
-        for assertion in (
-            child for child in ast.walk(function) if isinstance(child, ast.Assert)
-        ):
-            mentioned = {
-                str(child.value)
-                for child in ast.walk(assertion.test)
-                if isinstance(child, ast.Constant) and isinstance(child.value, str)
-            }
+    for call, function, parents in calls:
+        for test, assertion in _positive_assertion_checks(function):
+            flow = Flow(function, assertion.lineno)
             for environment in _static_loop_environments(
                 assertion, function, parents
             ):
-                mentioned.update(
-                    str(environment[child.id])
-                    for child in ast.walk(assertion.test)
-                    if isinstance(child, ast.Name) and child.id in environment
-                )
-            if mentioned & expected:
-                return True
+                if required_bin(test, call, flow, expected, environment):
+                    return True
     return False
 
 
 def _coverage_consumer_requires_temporal_trigger(
     implementation: ast.FunctionDef | ast.AsyncFunctionDef,
     calls: Sequence[tuple[ast.Call, ast.AST, dict[ast.AST, ast.AST]]],
+    configuration_parameters: frozenset[str] = frozenset(),
 ) -> bool:
     """Require proof that the temporal event occurred before awarding a bin.
 
@@ -1042,41 +1305,173 @@ def _coverage_consumer_requires_temporal_trigger(
     consumer. Both forms prevent an idle trace from receiving coverage credit.
     """
 
-    markers = ("trigger", "observed", "seen", "saw", "stall", "cycle", "count")
-    visible_functions = [implementation, *(function for _, function, _ in calls)]
-    for function in visible_functions:
-        for assertion in (
-            child for child in ast.walk(function) if isinstance(child, ast.Assert)
-        ):
-            rendered = ast.unparse(assertion.test).lower()
-            if not any(marker in rendered for marker in markers):
-                continue
-            if isinstance(assertion.test, (ast.Name, ast.Attribute, ast.Subscript)):
-                # ``assert trigger_seen`` is the direct, idiomatic proof that
-                # the temporal event happened. Requiring a redundant
-                # ``trigger_seen != False`` comparison creates false rejects.
+    arguments = [*implementation.args.posonlyargs, *implementation.args.args, *implementation.args.kwonlyargs]
+    observed_names = {arg.arg for arg in arguments} - set(configuration_parameters) - {"dut"}
+    visible_functions = [(None, implementation, observed_names)]
+    for call, function, _ in calls:
+        supplied = {i: value for i, value in enumerate(call.args)}
+        supplied.update({i: keyword.value for keyword in call.keywords
+                         for i, argument in enumerate(arguments) if keyword.arg == argument.arg})
+        roots = {n.id for i, value in supplied.items() if i < len(arguments) and arguments[i].arg in observed_names
+                 for n in ast.walk(value) if isinstance(n, ast.Name)}
+        visible_functions.append((call, function, roots))
+    for call, function, roots in visible_functions:
+        parents = {child: parent for parent in ast.walk(function) for child in ast.iter_child_nodes(parent)}
+        for test, assertion in _positive_assertion_checks(function):
+            flow = Flow(function, assertion.lineno)
+            if positive_witness(test, flow, roots, call):
                 return True
-            if (
-                isinstance(assertion.test, ast.Call)
-                and _called_leaf_name(assertion.test) == "any"
-            ):
-                # ``assert any(predicate(sample) for sample in observed_trace)``
-                # is likewise a direct non-vacuity proof: an empty trace or a
-                # trace without the named trigger evaluates false.
-                return True
-            if any(
-                isinstance(child, (ast.Gt, ast.GtE, ast.NotEq))
-                for child in ast.walk(assertion.test)
-            ):
-                return True
-            if any(
-                isinstance(child, ast.Constant)
-                and isinstance(child.value, str)
-                and any(marker in child.value.lower() for marker in markers[:4])
-                for child in ast.walk(assertion.test)
-            ):
-                return True
+            current = assertion
+            while current in parents:
+                parent = parents[current]
+                # An explicit witness check inside the positive observed-event
+                # branch is not vacuous. Never use an else/negative branch.
+                if (isinstance(parent, ast.If) and current in parent.body
+                        and positive_witness(parent.test, flow, roots, call)):
+                    return True
+                current = parent
     return False
+
+
+def _resolve_static_literal(value: ast.AST, variables: Mapping[str, Any]) -> Any:
+    """Read literal scenario tables/aliases without eval or generated imports."""
+    if isinstance(value, ast.Name) and value.id in variables:
+        return variables[value.id]
+    if isinstance(value, (ast.List, ast.Tuple)):
+        if len(value.elts) > 8192:
+            raise ValueError("Scenario sequence exceeds static bound")
+        items = [_resolve_static_literal(item, variables) for item in value.elts]
+        return tuple(items) if isinstance(value, ast.Tuple) else items
+    if isinstance(value, ast.BinOp):
+        left = _resolve_static_literal(value.left, variables)
+        right = _resolve_static_literal(value.right, variables)
+        if type(left) is int and type(right) is int:
+            if max(left.bit_length(), right.bit_length()) > 4096:
+                raise ValueError("Scenario integer exceeds static bound")
+            if isinstance(value.op, ast.Add):
+                result = left + right
+            elif isinstance(value.op, ast.Sub):
+                result = left - right
+            elif isinstance(value.op, ast.Mult):
+                result = left * right
+            elif isinstance(value.op, (ast.FloorDiv, ast.Mod)) and right:
+                result = left // right if isinstance(value.op, ast.FloorDiv) else left % right
+            else:
+                raise ValueError("Unsupported scenario arithmetic")
+            if result.bit_length() <= 4096:
+                return result
+        elif isinstance(left, (list, tuple, str)):
+            if (isinstance(value.op, ast.Mult) and type(right) is int
+                    and 0 <= right <= 8192 and len(left) * right <= 8192):
+                return left * right
+            if (isinstance(value.op, ast.Add) and type(right) is type(left)
+                    and len(left) + len(right) <= 8192):
+                return left + right
+        raise ValueError("Unsupported or oversized scenario expression")
+    if isinstance(value, ast.Subscript):
+        container = _resolve_static_literal(value.value, variables)
+        key = _resolve_static_literal(value.slice, variables)
+        if not isinstance(container, (dict, list, tuple, str)) or not isinstance(key, (str, int)):
+            raise ValueError("Nonliteral scenario table index")
+        try:
+            return container[key]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ValueError("Unknown scenario table item") from exc
+    if isinstance(value, ast.Dict):
+        result = {}
+        for key, item in zip(value.keys, value.values):
+            if key is None:
+                result.update(_resolve_static_literal(item, variables))
+            else:
+                result[_resolve_static_literal(key, variables)] = _resolve_static_literal(item, variables)
+        return result
+    return ast.literal_eval(value)
+
+
+def _module_scenario_constants(parents: Mapping[ast.AST, ast.AST]) -> dict[str, Any]:
+    module = next((p for p in parents.values() if isinstance(p, ast.Module)), None)
+    if module is None:
+        return {}
+    definitions: dict[str, list[ast.AST]] = {}
+    for statement in module.body:
+        if not isinstance(statement, (ast.Assign, ast.AnnAssign)) or statement.value is None:
+            continue
+        targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
+        if len(targets) == 1 and isinstance(targets[0], ast.Name):
+            definitions.setdefault(targets[0].id, []).append(statement.value)
+    invalid = set()
+
+    def analyze_scope(scope, inherited):
+        nodes, children = [], []
+
+        class ScopeVisitor(ast.NodeVisitor):
+            def generic_visit(self, node):
+                nodes.append(node)
+                super().generic_visit(node)
+
+            def visit_FunctionDef(self, node):
+                if node is scope:
+                    self.generic_visit(node)
+                else:
+                    children.append(node)
+
+            visit_AsyncFunctionDef = visit_FunctionDef
+
+        ScopeVisitor().visit(scope)
+        environment = {name: set(roots) for name, roots in inherited.items()}
+        globals_written = {name for node in nodes if isinstance(node, ast.Global) for name in node.names}
+        if not isinstance(scope, ast.Module):
+            shadows = {node.id for node in nodes if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+            shadows.update(node.arg for node in nodes if isinstance(node, ast.arg))
+            for name in shadows - globals_written:
+                environment[name] = set()
+
+        def roots(value):
+            if isinstance(value, ast.Name):
+                return environment.get(value.id, set())
+            if isinstance(value, ast.Subscript):
+                return roots(value.value)
+            if isinstance(value, ast.IfExp):
+                return roots(value.body) | roots(value.orelse)
+            return set()  # A computed function result is not an alias by name.
+
+        assignments = [node for node in nodes if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None]
+        for _ in range(len(assignments)):
+            changed = False
+            for assignment in assignments:
+                targets = assignment.targets if isinstance(assignment, ast.Assign) else [assignment.target]
+                for target in targets:
+                    if isinstance(target, ast.Name):
+                        previous = environment.get(target.id, set())
+                        updated = previous | roots(assignment.value)
+                        changed |= updated != previous
+                        environment[target.id] = updated
+            if not changed:
+                break
+        for node in nodes:
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    if isinstance(target, ast.Subscript):
+                        invalid.update(roots(target.value))
+                    elif isinstance(target, ast.Name) and target.id in globals_written:
+                        invalid.add(target.id)
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in {"update", "clear", "pop", "popitem", "setdefault", "append", "extend", "remove"}):
+                invalid.update(roots(node.func.value))
+        for child in children:
+            analyze_scope(child, environment)
+
+    analyze_scope(module, {name: {name} for name in definitions})
+    result = {}
+    for name, values in definitions.items():
+        if len(values) != 1 or name in invalid:
+            continue
+        try:
+            result[name] = _resolve_static_literal(values[0], result)
+        except (ValueError, TypeError, SyntaxError):
+            continue
+    return result
 
 
 def _literal_call_bindings(
@@ -1089,9 +1484,7 @@ def _literal_call_bindings(
     variables = variables or {}
 
     def resolve(value: ast.AST) -> Any:
-        if isinstance(value, ast.Name) and value.id in variables:
-            return variables[value.id]
-        return ast.literal_eval(value)
+        return _resolve_static_literal(value, variables)
 
     positional = [
         argument.arg
@@ -1107,6 +1500,12 @@ def _literal_call_bindings(
                 bindings[name] = resolve(default)
             except (ValueError, TypeError, SyntaxError):
                 pass
+    for argument, default in zip(implementation.args.kwonlyargs, implementation.args.kw_defaults):
+        if default is not None:
+            try:
+                bindings[argument.arg] = resolve(default)
+            except (ValueError, TypeError, SyntaxError):
+                pass
     for name, value in zip(positional, call.args):
         try:
             bindings[name] = resolve(value)
@@ -1114,6 +1513,12 @@ def _literal_call_bindings(
             bindings.pop(name, None)
     for keyword in call.keywords:
         if keyword.arg is None:
+            try:
+                expanded = resolve(keyword.value)
+                if isinstance(expanded, dict) and all(isinstance(key, str) for key in expanded):
+                    bindings.update(expanded)
+            except (ValueError, TypeError, SyntaxError):
+                pass
             continue
         try:
             bindings[keyword.arg] = resolve(keyword.value)
@@ -1142,10 +1547,11 @@ def _static_loop_environments(
     node: ast.AST,
     function: ast.FunctionDef | ast.AsyncFunctionDef,
     parents: Mapping[ast.AST, ast.AST],
+    variables: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Expand a simple literal scenario table surrounding one expression."""
 
-    constants: dict[str, Any] = {}
+    constants: dict[str, Any] = dict(variables or {})
     for statement in function.body:
         if not isinstance(statement, (ast.Assign, ast.AnnAssign)):
             continue
@@ -1153,7 +1559,7 @@ def _static_loop_environments(
         if len(targets) != 1 or not isinstance(targets[0], ast.Name):
             continue
         try:
-            constants[targets[0].id] = ast.literal_eval(statement.value)
+            constants[targets[0].id] = _resolve_static_literal(statement.value, constants)
         except (ValueError, TypeError, SyntaxError):
             continue
 
@@ -1168,15 +1574,31 @@ def _static_loop_environments(
     environments: list[dict[str, Any]] = [{}]
     for loop in reversed(loops):
         try:
-            values = (
-                constants[loop.iter.id]
-                if isinstance(loop.iter, ast.Name) and loop.iter.id in constants
-                else ast.literal_eval(loop.iter)
-            )
+            if (isinstance(loop.iter, ast.Call) and isinstance(loop.iter.func, ast.Name)
+                    and loop.iter.func.id == "range" and not loop.iter.keywords):
+                module = next((p for p in parents.values() if isinstance(p, ast.Module)), function)
+                if any((isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id == "range")
+                       or isinstance(n, ast.arg) and n.arg == "range"
+                       or isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == "range"
+                       or isinstance(n, ast.alias) and (n.asname or n.name) == "range"
+                       for n in ast.walk(module)):
+                    return []
+                arguments = [_resolve_static_literal(a, constants) for a in loop.iter.args]
+                if not 1 <= len(arguments) <= 3 or not all(type(a) is int for a in arguments):
+                    return []
+                values = range(*arguments)
+            else:
+                values = _resolve_static_literal(loop.iter, constants)
         except (ValueError, TypeError, SyntaxError, KeyError):
             return environments
-        if not isinstance(values, (tuple, list)):
+        if not isinstance(values, (tuple, list, range)):
             return environments
+        try:
+            size = len(values)
+        except OverflowError:
+            return []
+        if not size or size * len(environments) > 256:
+            return []
         expanded: list[dict[str, Any]] = []
         for environment in environments:
             for value in values:
@@ -1191,6 +1613,7 @@ def _static_loop_environments(
 def _literal_assignments_before_call(
     call: ast.Call,
     function: ast.FunctionDef | ast.AsyncFunctionDef,
+    variables: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve simple local constants assigned before a direct helper call.
 
@@ -1204,6 +1627,7 @@ def _literal_assignments_before_call(
     call_line = getattr(call, "lineno", 0)
     candidates: dict[str, list[Any]] = {}
     invalid: set[str] = set()
+    known = dict(variables or {})
 
     class Visitor(ast.NodeVisitor):
         def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -1224,9 +1648,12 @@ def _literal_assignments_before_call(
                 return
             name = targets[0].id
             try:
-                candidates.setdefault(name, []).append(ast.literal_eval(node.value))
+                value = _resolve_static_literal(node.value, known)
+                candidates.setdefault(name, []).append(value)
+                known[name] = value
             except (ValueError, TypeError, SyntaxError):
                 invalid.add(name)
+                known.pop(name, None)
 
         def visit_Assign(self, node: ast.Assign) -> None:
             self._record(node)
@@ -1313,18 +1740,79 @@ def _unexercised_scenarios(
     implementation: ast.FunctionDef | ast.AsyncFunctionDef,
     calls: Sequence[tuple[ast.Call, ast.AST, dict[ast.AST, ast.AST]]],
     scenarios: Sequence[Mapping[str, Any]],
+    sources: Mapping[str, str] | None = None,
 ) -> list[str]:
-    """Return scenario names whose declared parameter set is never invoked."""
+    """Return scenarios with no statically resolved execution binding."""
+
+    def same_value(actual, expected):
+        # JSON has one sequence representation; Python Sequence APIs also
+        # accept tuples. Preserve order and every nested value, never sets.
+        if isinstance(actual, (list, tuple)) and isinstance(expected, (list, tuple)):
+            return len(actual) == len(expected) and all(same_value(a, e) for a, e in zip(actual, expected))
+        if isinstance(actual, dict) and isinstance(expected, dict):
+            return actual.keys() == expected.keys() and all(same_value(actual[k], expected[k]) for k in expected)
+        if type(actual) in (int, float) and type(expected) in (int, float):
+            return actual == expected
+        return type(actual) is type(expected) and actual == expected
+
+    definition_counts: dict[str, int] = {}
+    for source in (sources or {}).values():
+        try:
+            tree = ast.parse(source)
+        except SyntaxError:
+            continue
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                definition_counts[node.name] = definition_counts.get(node.name, 0) + 1
+
+    def environments(call, function, parents, visited=frozenset()):
+        if function.name in visited or len(visited) >= 12:
+            return []
+        inherited = [{}]
+        if sources and not (function.name.startswith("test_") or any(
+                _decorator_name(d).rsplit(".", 1)[-1] == "test" for d in function.decorator_list)):
+            # Follow only uniquely defined helpers. An ambiguous same-name
+            # function cannot supply another module's scenario constants.
+            if definition_counts.get(function.name) != 1:
+                return []
+            inherited = []
+            for outer, owner, ancestry in _extension_symbol_calls(sources, function.name):
+                for values in environments(outer, owner, ancestry, visited | {function.name}):
+                    inherited.append(_literal_call_bindings(outer, function, values))
+                    if len(inherited) >= 256:
+                        break
+        result = []
+        for values in inherited:
+            module = _module_scenario_constants(parents)
+            for loop in _static_loop_environments(call, function, parents, {**module, **values}):
+                local = _literal_assignments_before_call(call, function, {**module, **values, **loop})
+                current = {**module, **values, **loop}
+                flow = Flow(function, call.lineno)
+                written = {n.id for n in ast.walk(function)
+                           if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+                           and getattr(n, 'lineno', call.lineno) < call.lineno}
+                for name in written | flow.mutated:
+                    current.pop(name, None)
+                # Loop targets are supplied by the enumerated environment;
+                # explicit local assignments override those values, never vice versa.
+                reassigned = {n.target.id for n in ast.walk(function)
+                              if isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name)
+                              and n.lineno < call.lineno}
+                current.update({name: value for name, value in loop.items()
+                                if name not in flow.mutated | reassigned})
+                current.update({name: value for name, value in local.items()
+                                if name not in flow.mutated | reassigned})
+                result.append(current)
+                if len(result) >= 256:
+                    return result
+        return result
 
     call_bindings: list[dict[str, Any]] = []
     for call, function, parents in calls:
-        local_constants = _literal_assignments_before_call(call, function)
-        for environment in _static_loop_environments(call, function, parents):
+        for environment in environments(call, function, parents):
             call_bindings.append(
                 _literal_call_bindings(
-                    call,
-                    implementation,
-                    {**local_constants, **environment},
+                    call, implementation, environment,
                 )
             )
     call_bindings.extend(_internal_scenario_bindings(implementation))
@@ -1334,7 +1822,8 @@ def _unexercised_scenarios(
         if not isinstance(parameters, Mapping) or not parameters:
             continue
         if not any(
-            all(bindings.get(str(name)) == value for name, value in parameters.items())
+            all(str(name) in bindings and same_value(bindings[str(name)], value)
+                for name, value in parameters.items())
             for bindings in call_bindings
         ):
             missing.append(str(scenario.get("name", "<unnamed>")))
@@ -1366,75 +1855,37 @@ def _extension_coverage_call_is_recorded(
     function: ast.AST,
     parents: Mapping[ast.AST, ast.AST],
     request_id: str,
+    sources: Mapping[str, str] | None = None,
+    coverage_owners: Mapping[str, set[str]] | None = None,
+    visited: frozenset[str] = frozenset(),
 ) -> bool:
     """Recognize the exact classifier-result to trusted-runtime handoff."""
 
-    result_names: set[str] = set()
-    parent = parents.get(call)
-    if isinstance(parent, ast.Await):
-        parent = parents.get(parent)
-    if isinstance(parent, ast.Assign) and len(parent.targets) == 1 and isinstance(
-        parent.targets[0], ast.Name
-    ):
-        result_names.add(parent.targets[0].id)
-    elif isinstance(parent, ast.AnnAssign) and isinstance(parent.target, ast.Name):
-        result_names.add(parent.target.id)
-
-    # A temporal sampler is commonly launched before stimulus and joined later:
-    #
-    #   monitor = cocotb.start_soon(sample(...))
-    #   sample = await monitor
-    #
-    # Follow that local task-handle handoff so this safe concurrent form receives
-    # the same coverage credit as ``sample = await sample(...)``.
-    current: ast.AST = call
-    task_handle = ""
-    while current in parents:
-        current = parents[current]
-        if isinstance(current, ast.Assign):
-            if len(current.targets) == 1 and isinstance(current.targets[0], ast.Name):
-                task_handle = current.targets[0].id
-            break
-        if isinstance(current, (ast.stmt, ast.FunctionDef, ast.AsyncFunctionDef)):
-            break
-    if task_handle:
-        for candidate in ast.walk(function):
-            if not isinstance(candidate, (ast.Assign, ast.AnnAssign)):
-                continue
-            target = (
-                candidate.targets[0]
-                if isinstance(candidate, ast.Assign) and len(candidate.targets) == 1
-                else candidate.target
-                if isinstance(candidate, ast.AnnAssign)
-                else None
-            )
-            value = candidate.value
-            if (
-                isinstance(target, ast.Name)
-                and isinstance(value, ast.Await)
-                and isinstance(value.value, ast.Name)
-                and value.value.id == task_handle
-            ):
-                result_names.add(target.id)
-
     for candidate in ast.walk(function):
-        if not (
-            isinstance(candidate, ast.Call)
-            and isinstance(candidate.func, ast.Name)
-            and candidate.func.id == "_contract_record_extension_coverage"
-            and len(candidate.args) >= 2
-            and isinstance(candidate.args[0], ast.Constant)
-            and candidate.args[0].value == request_id
-        ):
+        if not (isinstance(candidate, ast.Call)
+                and isinstance(candidate.func, ast.Name)
+                and candidate.func.id == "_contract_record_extension_coverage"
+                and len(candidate.args) >= 2
+                and isinstance(candidate.args[0], ast.Constant)
+                and candidate.args[0].value == request_id):
             continue
-        hits = candidate.args[1]
-        if result_names and any(
-            isinstance(child, ast.Name) and child.id in result_names
-            for child in ast.walk(hits)
-        ):
+        if Flow(function, candidate.lineno).bins(candidate.args[1], call):
             return True
-        if any(child is call for child in ast.walk(hits)):
-            return True
+    # A shared classifier can be transparently returned through another
+    # declared classifier. Follow its result to that wrapper's exact owner,
+    # rather than requiring a runtime recorder inside every pure helper.
+    if sources and function.name not in visited and len(visited) < 12:
+        returned = any(isinstance(item, ast.Return) and item.value is not None
+                       and Flow(function, item.lineno).bins(item.value, call)
+                       for item in ast.walk(function))
+        if returned:
+            outer = _extension_symbol_calls(sources, function.name)
+            owners = (coverage_owners or {}).get(function.name, {request_id})
+            if outer and all(any(_extension_coverage_call_is_recorded(
+                    invocation, caller, ancestry, owner, sources, coverage_owners,
+                    visited | {function.name}) for owner in owners)
+                    for invocation, caller, ancestry in outer):
+                return True
     return False
 
 
@@ -1468,53 +1919,195 @@ def _result_field_is_asserted(
 ) -> bool:
     """Recognize direct or assigned checker-result enforcement."""
 
-    current: ast.AST = call
-    while current in parents:
-        current = parents[current]
-        if isinstance(current, ast.Assert):
-            return True
-        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            break
+    return any(required_field(assertion.test, call, Flow(function, assertion.lineno), field)
+               for assertion in ast.walk(function) if isinstance(assertion, ast.Assert))
 
-    parent = parents.get(call)
-    result_name = ""
-    if isinstance(parent, ast.Assign) and len(parent.targets) == 1 and isinstance(
-        parent.targets[0], ast.Name
+
+def _failure_appends_to_raised_list(fail, guard, function, parents, shadowed):
+    """Recognize a local, append-only error list that necessarily fails its wrapper."""
+    if not (
+        isinstance(fail, ast.Expr) and isinstance(fail.value, ast.Call)
+        and isinstance(fail.value.func, ast.Attribute)
+        and isinstance(fail.value.func.value, ast.Name)
+        and fail.value.func.attr == "append"
+        and len(fail.value.args) == 1 and not fail.value.keywords
     ):
-        result_name = parent.targets[0].id
-    elif isinstance(parent, ast.AnnAssign) and isinstance(parent.target, ast.Name):
-        result_name = parent.target.id
-    if not result_name or result_name == "_":
         return False
-
-    for assertion in (
-        node for node in ast.walk(function) if isinstance(node, ast.Assert)
-    ):
-        for node in ast.walk(assertion.test):
-            if (
-                isinstance(node, ast.Subscript)
-                and isinstance(node.value, ast.Name)
-                and node.value.id == result_name
-                and isinstance(node.slice, ast.Constant)
-                and node.slice.value == field
-            ):
-                return True
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == result_name
-                and node.func.attr == "get"
-                and node.args
-                and isinstance(node.args[0], ast.Constant)
-                and node.args[0].value == field
-            ):
-                return True
+    error_name = fail.value.func.value.id
+    owner = guard
+    while isinstance(parents.get(owner), ast.If):
+        owner = parents[owner]
+    index = function.body.index(owner)
+    before, after = function.body[:index], function.body[index + 1:]
+    initializations = [
+        statement.value for statement in before
+        if isinstance(statement, (ast.Assign, ast.AnnAssign))
+        and (len(statement.targets) == 1 if isinstance(statement, ast.Assign) else True)
+        and isinstance(target := (statement.targets[0] if isinstance(statement, ast.Assign)
+                                  else statement.target), ast.Name)
+        and target.id == error_name
+    ]
+    if len(initializations) != 1:
+        return False
+    initial = initializations[0]
+    if not (isinstance(initial, ast.List)
+            or "list" not in shadowed and isinstance(initial, ast.Call)
+            and isinstance(initial.func, ast.Name) and initial.func.id == "list"
+            and len(initial.args) <= 1 and not initial.keywords):
+        return False
+    nodes = list(ast.walk(function))
+    stores = [node for node in nodes if isinstance(node, ast.Name)
+              and isinstance(node.ctx, ast.Store) and node.id == error_name]
+    if len(stores) != 1 or any(isinstance(node, (ast.Global, ast.Nonlocal)) and error_name in node.names
+                               for node in nodes):
+        return False
+    for position, statement in enumerate(after):
+        if (isinstance(statement, ast.If) and isinstance(statement.test, ast.Name)
+                and statement.test.id == error_name and len(statement.body) == 1
+                and isinstance(statement.body[0], ast.Raise)):
+            escaping = (ast.Return, ast.Try, ast.TryStar, ast.With, ast.AsyncWith)
+            if any(isinstance(node, escaping) for item in [owner, *after[:position]]
+                   for node in ast.walk(item)):
+                return False
+            raise_statement = statement.body[0]
+            in_raise = set(ast.walk(raise_statement))
+            for node in nodes:
+                if not (isinstance(node, ast.Name) and node.id == error_name and node is not stores[0]):
+                    continue
+                access = parents.get(node)
+                if node is statement.test or node in in_raise:
+                    continue
+                if not (isinstance(access, ast.Attribute) and access.attr == "append"
+                        and isinstance(invocation := parents.get(access), ast.Call)
+                        and invocation.func is access and isinstance(parents.get(invocation), ast.Expr)):
+                    return False
+            return True
     return False
 
 
+def _result_field_guards_checked_wrapper(
+    call: ast.Call, function: ast.AST, parents: Mapping[ast.AST, ast.AST],
+    field: str, sources: Mapping[str, str],
+) -> bool:
+    """Accept a helper failure propagated by a checked Boolean wrapper."""
+    # bool(...) is a valid positive-field conversion only when it really is
+    # the builtin, not an authored replacement that returns True on failure.
+    shadowed = {
+        name for name in ("bool", "list")
+        if any((isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and n.name == name)
+               or isinstance(n, ast.arg) and n.arg == name
+               or isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id == name
+               or isinstance(n, ast.alias) and (n.asname or n.name) == name
+               for source in sources.values() for n in ast.walk(ast.parse(source)))
+    }
+    if "bool" in shadowed:
+        return False
+    assignment = parents.get(call)
+    if not (isinstance(assignment, ast.Assign) and len(assignment.targets) == 1
+            and isinstance(assignment.targets[0], ast.Name)
+            and isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        return False
+    # A helper can be invoked conditionally (for example, only when payloads
+    # exist). Require its failure guard in the very same straight-line suite.
+    # Do not traverse loops, exception handlers or finally blocks: they can
+    # catch, skip or override failure propagation. This is not path proof.
+    owner = parents.get(assignment)
+    ancestor = owner
+    while ancestor is not function:
+        if not isinstance(ancestor, ast.If):
+            return False
+        ancestor = parents.get(ancestor)
+    suite = next((body for body in (owner.body, getattr(owner, "orelse", []))
+                  if assignment in body), None)
+    if suite is None:
+        return False
+    result_name = assignment.targets[0].id
+    if sum(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id == result_name
+           for n in ast.walk(function)) != 1:
+        return False
+    guarded = False
+    for statement in suite:
+        if isinstance(statement, ast.Return) and statement.lineno > assignment.lineno:
+            intervening = suite[suite.index(assignment) + 1:suite.index(statement)]
+            if (not any(isinstance(n, (ast.Return, ast.Raise)) for s in intervening for n in ast.walk(s))
+                    and required_field(statement.value, call, Flow(function, statement.lineno), field)):
+                guarded = True
+        if not (isinstance(statement, ast.If) and isinstance(statement.test, ast.UnaryOp)
+                and isinstance(statement.test.op, ast.Not) and len(statement.body) == 1):
+            continue
+        fail = statement.body[0]
+        intervening = suite[suite.index(assignment) + 1:suite.index(statement)]
+        if (statement.lineno > assignment.lineno
+                and not any(isinstance(n, (ast.Return, ast.Raise)) for s in intervening for n in ast.walk(s))
+                and required_field(statement.test.operand, call, Flow(function, statement.lineno), field)
+                and (isinstance(fail, ast.Raise) or isinstance(fail, ast.Return)
+                     and isinstance(fail.value, ast.Constant) and fail.value.value is False
+                     or _failure_appends_to_raised_list(fail, statement, function, parents, shadowed))):
+            guarded = True
+    if not guarded:
+        return False
+    return any(_call_result_is_consumed(wrapper_call, owner, wrapper_parents, require_assertion=True)
+               for wrapper_call, owner, wrapper_parents in _extension_symbol_calls(sources, function.name))
+
+
+def _result_field_guards_checked_bin(call, function, field, sources):
+    """A required returned bin can enforce a helper decision without a second assert."""
+    names = tuple(guarded_result_bins(function, call, field))
+    return bool(names) and _coverage_consumer_asserts_named_bin(
+        _extension_symbol_calls(sources, function.name), names,
+    )
+
+
+def _forwarded_capture_binding_keys(function, capture_call, sources):
+    """Recognize literal mapping access in one unambiguous local callee.
+
+    This is an ABI consumption check only, not evidence that those observations
+    are checked correctly. Dynamic/imported callees and overwritten inputs do
+    not supply statically proven keys.
+    """
+    definitions={}
+    for source in sources.values():
+        for node in ast.parse(source).body:
+            if isinstance(node,(ast.FunctionDef,ast.AsyncFunctionDef)):
+                definitions.setdefault(node.name,[]).append(node)
+    keys=set()
+    caller_parents={child:parent for parent in ast.walk(function) for child in ast.iter_child_nodes(parent)}
+    for invocation in ast.walk(function):
+        if not isinstance(invocation,ast.Call) or not isinstance(invocation.func,ast.Name):
+            continue
+        owner=caller_parents.get(invocation)
+        while owner is not None and not isinstance(owner,(ast.FunctionDef,ast.AsyncFunctionDef,ast.Lambda)):
+            owner=caller_parents.get(owner)
+        if owner is not function:
+            continue
+        callees=definitions.get(invocation.func.id,[])
+        if len(callees)!=1 or any(isinstance(arg,ast.Starred) for arg in invocation.args) or any(k.arg is None for k in invocation.keywords):
+            continue
+        callee=callees[0]
+        parameters=[*callee.args.posonlyargs,*callee.args.args]
+        actuals={p.arg:arg for p,arg in zip(parameters,invocation.args)}
+        actuals.update({k.arg:k.value for k in invocation.keywords})
+        flow=Flow(function,invocation.lineno)
+        forwarded={parameter for parameter,actual in actuals.items() if flow.result(actual,capture_call)}
+        parents={child:parent for parent in ast.walk(callee) for child in ast.iter_child_nodes(parent)}
+        for node in ast.walk(callee):
+            if not (isinstance(node,ast.Subscript) and isinstance(node.value,ast.Name)
+                    and node.value.id in forwarded and isinstance(node.slice,ast.Constant)
+                    and isinstance(node.slice.value,str)):
+                continue
+            owner=parents.get(node)
+            while owner is not None and not isinstance(owner,(ast.FunctionDef,ast.AsyncFunctionDef,ast.Lambda)):
+                owner=parents.get(owner)
+            callee_flow=Flow(callee,node.lineno)
+            if (owner is callee and node.value.id not in callee_flow.definitions
+                    and node.value.id not in callee_flow.mutated):
+                keys.add(node.slice.value)
+    return keys
+
+
 def _component_invocation_errors(
-    sources: Mapping[str, str], component: Mapping[str, Any]
+    sources: Mapping[str, str], component: Mapping[str, Any],
+    interface: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """Apply the selected component ABI's anti-vacuity call constraints."""
 
@@ -1525,6 +2118,33 @@ def _component_invocation_errors(
     calls = _extension_symbol_calls(sources, symbol)
     errors: list[str] = []
     component_id = str(component.get("id", ""))
+    parameters = contract.get("parameters")
+    if isinstance(parameters, list):
+        # Metadata comes from inspect.signature on the trusted catalog
+        # entrypoint, never from executing or importing generated source.
+        positional = [p["name"] for p in parameters if p["kind"] in {"POSITIONAL_ONLY", "POSITIONAL_OR_KEYWORD"}]
+        keyword_names = {p["name"] for p in parameters if p["kind"] in {"POSITIONAL_OR_KEYWORD", "KEYWORD_ONLY"}}
+        mandatory = {p["name"] for p in parameters if p["required"]}
+        varargs = any(p["kind"] == "VAR_POSITIONAL" for p in parameters)
+        varkw = any(p["kind"] == "VAR_KEYWORD" for p in parameters)
+        for call, _, _ in calls:
+            if any(isinstance(arg, ast.Starred) for arg in call.args) or any(k.arg is None for k in call.keywords):
+                errors.append(f"component {component_id!r} requires explicit ABI arguments; unpacked arguments cannot be statically bound")
+                continue
+            named = [k.arg for k in call.keywords]
+            bound = set(positional[:len(call.args)])
+            problems = []
+            if not varargs and len(call.args) > len(positional):
+                problems.append("too many positional arguments (keyword-only parameters must be named)")
+            if not varkw and set(named) - keyword_names:
+                problems.append(f"unexpected keyword(s) {sorted(set(named) - keyword_names)}")
+            if bound & set(named) or len(named) != len(set(named)):
+                problems.append("multiple values for an argument")
+            missing = mandatory - bound - set(named)
+            if missing:
+                problems.append(f"missing required argument(s) {sorted(missing)}")
+            if problems:
+                errors.append(f"component {component_id!r} call violates normative ABI: " + "; ".join(problems))
     if component_id in {
         "protocol.driver.contract_event_source",
         "protocol.monitor.contract_event_trace",
@@ -1610,6 +2230,7 @@ def _component_invocation_errors(
                     )
                     continue
                 used_keys: set[str] = set()
+                used_keys.update(_forwarded_capture_binding_keys(function,call,sources))
                 extracted_names: dict[str, str] = {}
                 for node in ast.walk(function):
                     if not (
@@ -1659,6 +2280,91 @@ def _component_invocation_errors(
     if not isinstance(constraints, Mapping) or not constraints:
         return errors
     for call, function, parents in calls:
+        for name, rule in constraints.get("literal_mapping_arguments", {}).items():
+            value = _component_call_argument(call, name, required)
+            if value is None:
+                continue
+            flow = Flow(function, call.lineno)
+            if isinstance(value, ast.Name) and value.id not in flow.mutated:
+                value = flow.resolve(value)
+            try:
+                literal = ast.literal_eval(value)
+            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+                # Dynamic mappings still need runtime validation. Never execute
+                # generated expressions just to decide their admissibility.
+                continue
+            if literal is None and rule.get("allow_none"):
+                continue
+            allowed = set(rule.get("allowed_keys", ()))
+            problems = []
+            if not isinstance(literal, dict):
+                problems.append("must be a mapping")
+            else:
+                unknown = set(literal) - allowed
+                if unknown:
+                    problems.append(f"unknown keys {sorted(map(str, unknown))}; allowed keys are {sorted(allowed)}")
+                if rule.get("nonnegative_integer_values"):
+                    if any(type(item) is not int or item < 0 for item in literal.values()):
+                        problems.append("values must be nonnegative integers, not booleans")
+                    elif rule.get("positive_total") and sum(literal.values()) <= 0:
+                        problems.append("at least one bounded request count must be positive; an all-zero call is not an executable reuse path")
+            if problems:
+                errors.append(f"component {component_id!r} argument {name!r}: " + "; ".join(problems))
+        one_of = tuple(map(str, constraints.get("require_one_of_arguments", [])))
+        if one_of and not any(
+            (value := _component_call_argument(call, name, required)) is not None
+            and not (isinstance(value, ast.Constant) and value.value in (None, False, 0))
+            for name in one_of
+        ):
+            errors.append(f"component {component_id!r} requires a finite completion condition: supply one of {one_of}")
+        for name in constraints.get("positive_literal_arguments", []):
+            value = _component_call_argument(call, name, required)
+            if isinstance(value, ast.Constant) and value.value is not None and (
+                isinstance(value.value, bool) or not isinstance(value.value, int) or value.value <= 0
+            ):
+                errors.append(f"component {component_id!r} argument {name!r} must be positive for required activity")
+        direction = constraints.get("channel_direction")
+        channel = _component_call_argument(call, "channel", required)
+        if direction and isinstance(channel, ast.Name):
+            # Resolve only an unambiguous literal assignment. Dynamic bindings
+            # remain subject to the driver and actual simulation, never eval.
+            definitions = [node.value for content in sources.values()
+                           for node in ast.parse(content).body
+                           if isinstance(node, (ast.Assign, ast.AnnAssign))
+                           and any(isinstance(target, ast.Name) and target.id == channel.id
+                                   for target in (node.targets if isinstance(node, ast.Assign) else [node.target]))]
+            definitions.extend(node.value for node in ast.walk(function)
+                               if isinstance(node, (ast.Assign, ast.AnnAssign))
+                               and getattr(node, "lineno", 0) < call.lineno
+                               and any(isinstance(target, ast.Name) and target.id == channel.id
+                                       for target in (node.targets if isinstance(node, ast.Assign) else [node.target])))
+            if len(definitions) == 1:
+                channel = definitions[0]
+        if direction and isinstance(channel, ast.Dict) and all(isinstance(key, ast.Constant) and isinstance(key.value, str) for key in channel.keys):
+            values = {key.value: value for key, value in zip(channel.keys, channel.values)}
+            missing = set(constraints.get("channel_binding_keys", [])) - set(values)
+            if missing:
+                errors.append(f"component {component_id!r} channel binding lacks {sorted(missing)}; use the generated accessor or complete direction/valid/fields mapping")
+            if isinstance(values.get("direction"), ast.Constant) and values["direction"].value != direction:
+                errors.append(f"component {component_id!r} requires channel direction {direction!r}")
+            if isinstance(values.get("fields"), (ast.Constant, ast.List, ast.Tuple, ast.Set)):
+                errors.append(f"component {component_id!r} channel fields must be a mapping, not a scalar")
+            if interface is not None:
+                signal_directions = {str(s.get("name")): s.get("direction")
+                                     for s in interface.get("signals", [])}
+                producer = "input" if direction == "input" else "output"
+                expected_directions = [(values.get("valid"), producer),
+                                       (values.get("ready"), "output" if producer == "input" else "input")]
+                if isinstance(values.get("fields"), ast.Dict):
+                    expected_directions += [(value, producer) for value in values["fields"].values]
+                for value, expected_direction in expected_directions:
+                    if (isinstance(value, ast.Constant) and isinstance(value.value, str)
+                            and value.value and signal_directions.get(value.value) != expected_direction):
+                        errors.append(
+                            f"component {component_id!r} binds {value.value!r} as a DUT-{expected_direction} "
+                            f"signal but the frozen interface declares {signal_directions.get(value.value)!r}; "
+                            "never drive a DUT output or invent a channel handshake"
+                        )
         for name in map(str, constraints.get("nonempty_arguments", [])):
             if _is_statically_empty(_component_call_argument(call, name, required)):
                 errors.append(
@@ -1673,14 +2379,101 @@ def _component_invocation_errors(
                     "False in a required verification path"
                 )
         result_field = str(constraints.get("assert_result_field", ""))
-        if result_field and not _result_field_is_asserted(
-            call, function, parents, result_field
+        if result_field and not (
+            _result_field_is_asserted(call, function, parents, result_field)
+            or _result_field_guards_checked_wrapper(call, function, parents, result_field, sources)
+            or _result_field_guards_checked_bin(call, function, result_field, sources)
         ):
             errors.append(
                 f"component {component.get('id')!r} result field {result_field!r} "
                 "is not asserted by a reachable test"
             )
     return errors
+
+
+def _active_drive_signals(function, dut_receiver):
+    """Collect explicit nonzero or dynamic writes to a known DUT receiver."""
+    driven: set[str] = set()
+    for assignment in ast.walk(function):
+        if not isinstance(assignment, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            continue
+        targets = assignment.targets if isinstance(assignment, ast.Assign) else [assignment.target]
+        for target in targets:
+            if not (isinstance(target, ast.Attribute) and target.attr == "value"
+                    and isinstance(target.value, ast.Attribute)
+                    and ast.unparse(target.value.value) == dut_receiver):
+                continue
+            try:
+                literal = ast.literal_eval(assignment.value)
+            except (ValueError, TypeError, SyntaxError):
+                driven.add(target.value.attr)
+            else:
+                if bool(literal):
+                    driven.add(target.value.attr)
+    return driven
+
+
+def _owned_responder_drive_signals(trees, reachable):
+    """Follow explicitly started methods of imported, generated responder classes."""
+    from multigent.verifier_tool.orchestration.source_origin import ImportedAPIs
+
+    classes = {
+        f"{path.removesuffix('.py').replace('/', '.')}.{node.name}": node
+        for path, tree in trees.items() for node in tree.body
+        if isinstance(node, ast.ClassDef) and not (node.bases or node.keywords or node.decorator_list)
+    }
+    driven: set[str] = set()
+    if not classes:
+        return driven
+    for tree in trees.values():
+        origins = ImportedAPIs(tree)
+        for function in tree.body:
+            if not (isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef))
+                    and function.name in reachable):
+                continue
+            for call in ast.walk(function):
+                if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
+                        and isinstance(call.func.value, ast.Name)):
+                    continue
+                owner = origins.parents.get(call)
+                while owner is not None and not isinstance(owner, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                    owner = origins.parents.get(owner)
+                if owner is not function:
+                    continue
+                parent = origins.parents.get(call)
+                if not (isinstance(parent, ast.Await) or isinstance(parent, ast.Call)
+                        and parent.args == [call] and not parent.keywords
+                        and origins.resolve(parent.func, parent) == "cocotb.start_soon"):
+                    continue
+                constructor = Flow(function, call.lineno).single_definition(call.func.value.id)
+                if not isinstance(constructor, ast.Call):
+                    continue
+                responder = classes.get(origins.resolve(constructor.func, constructor))
+                if responder is None:
+                    continue
+                methods = {
+                    node.name: node for node in responder.body
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.decorator_list
+                }
+                init, method = methods.get("__init__"), methods.get(call.func.attr)
+                if not (isinstance(init, ast.FunctionDef) and isinstance(method, ast.AsyncFunctionDef)
+                        and method.args.args and len(init.args.args) >= 2):
+                    continue
+                receiver, formal = (arg.arg for arg in init.args.args[:2])
+                actual = constructor.args[0] if constructor.args else next(
+                    (keyword.value for keyword in constructor.keywords if keyword.arg == formal), None
+                )
+                if not (isinstance(actual, ast.Name) and actual.id == "dut"):
+                    continue
+                for binding in init.body:
+                    if not (isinstance(binding, ast.Assign) and len(binding.targets) == 1
+                            and isinstance(binding.value, ast.Name) and binding.value.id == formal):
+                        continue
+                    target = binding.targets[0]
+                    if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name) and target.value.id == receiver:
+                        dut_receiver = f"{method.args.args[0].arg}.{target.attr}"
+                        driven.update(_active_drive_signals(method, dut_receiver))
+    return driven
 
 
 def _protocol_completion_drive_errors(
@@ -1720,42 +2513,17 @@ def _protocol_completion_drive_errors(
     }
 
     reachable = _reachable_test_symbols(sources)
-    actively_driven: set[str] = set()
-    for content in sources.values():
+    trees: dict[str, ast.Module] = {}
+    for path, content in sources.items():
         try:
-            tree = ast.parse(content)
+            trees[path] = ast.parse(content)
         except SyntaxError:
             continue
+    actively_driven = _owned_responder_drive_signals(trees, reachable)
+    for tree in trees.values():
         for function in tree.body:
-            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            if function.name not in reachable:
-                continue
-            for assignment in ast.walk(function):
-                if not isinstance(assignment, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-                    continue
-                targets = (
-                    assignment.targets
-                    if isinstance(assignment, ast.Assign)
-                    else [assignment.target]
-                )
-                value = assignment.value
-                for target in targets:
-                    if not (
-                        isinstance(target, ast.Attribute)
-                        and target.attr == "value"
-                        and isinstance(target.value, ast.Attribute)
-                        and isinstance(target.value.value, ast.Name)
-                        and target.value.value.id == "dut"
-                    ):
-                        continue
-                    try:
-                        literal = ast.literal_eval(value)
-                    except (ValueError, TypeError, SyntaxError):
-                        actively_driven.add(target.value.attr)
-                    else:
-                        if bool(literal):
-                            actively_driven.add(target.value.attr)
+            if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)) and function.name in reachable:
+                actively_driven.update(_active_drive_signals(function, "dut"))
 
     errors: list[str] = []
     for binding in component.get("runtime_bindings", []):
@@ -1912,6 +2680,7 @@ def _temporal_output_has_activation_path(
                         continue
                     driven_inputs.add(assigned.value.attr)
     campaign_markers = {
+        "execute_checked_ready_valid_job",
         "run_code_owned_verification_campaign",
         "_contract_run_code_owned_verification_campaign",
         "_contract_automatic_verification_campaign",
@@ -1934,7 +2703,8 @@ def _temporal_test_starts_clock_or_campaign(
         "_contract_automatic_verification_campaign",
     }
     definitions: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
-    for content in sources.values():
+    roots: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+    for path, content in sources.items():
         try:
             tree = ast.parse(content)
         except SyntaxError:
@@ -1942,6 +2712,12 @@ def _temporal_test_starts_clock_or_campaign(
         for node in tree.body:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 definitions.setdefault(node.name, []).append(node)
+
+                if path.startswith("tests/") and (
+                    node.name.startswith("test_")
+                    or any(_decorator_name(d).rsplit(".", 1)[-1] == "test" for d in node.decorator_list)
+                ):
+                    roots.append(node)
 
     def reaches_clock_or_campaign(root: ast.AST) -> bool:
         pending = [root]
@@ -1960,8 +2736,25 @@ def _temporal_test_starts_clock_or_campaign(
                 pending.extend(definitions.get(name, []))
         return False
 
-    for _, function, _ in _extension_symbol_calls(sources, stimulus_symbol):
-        if reaches_clock_or_campaign(function):
+    def reaches_stimulus(root: ast.AST) -> bool:
+        pending, seen = [root], set()
+        while pending:
+            function = pending.pop()
+            if id(function) in seen:
+                continue
+            seen.add(id(function))
+            called = _called_symbol_names(function)
+            if stimulus_symbol in called:
+                return True
+            for name in called:
+                pending.extend(definitions.get(name, []))
+        return False
+
+    # The owning test may start Clock before delegating stimulus through a
+    # shared helper. Search from that test; a Clock in an unrelated test cannot
+    # satisfy this execution path.
+    for function in roots:
+        if reaches_stimulus(function) and reaches_clock_or_campaign(function):
             return True
     return False
 
@@ -2035,11 +2828,38 @@ def _call_result_is_consumed(
     *,
     require_assertion: bool,
 ) -> bool:
+    if require_assertion:
+        return any(
+            required_decision(test, call, Flow(function, assertion.lineno))
+            for test, assertion in _positive_assertion_checks(function)
+        )
     parent = parents.get(call)
     if isinstance(parent, ast.Await):
         parent = parents.get(parent)
+    # A direct boolean assertion often spells out the expected decision:
+    # assert checker(trace) is True. Compare/BoolOp/Not are expression nodes
+    # between the call and Assert, not an ignored return value. Do not accept
+    # always-truthy containers or merely putting the result in assert's message.
+    while isinstance(parent, (ast.Compare, ast.BoolOp, ast.UnaryOp)):
+        if isinstance(parent, ast.BoolOp) and isinstance(parent.op, ast.Or):
+            # A dynamic alternative can waive a false checker just as a
+            # literal True can. Require the check as a conjunct, not a fallback.
+            return False
+        if isinstance(parent, ast.UnaryOp) and not isinstance(parent.op, ast.Not):
+            return False
+        if isinstance(parent, ast.Compare) and not (
+            len(parent.ops) == 1 and isinstance(parent.ops[0], (ast.Is, ast.Eq))
+            and len(parent.comparators) == 1
+            and isinstance(parent.comparators[0], ast.Constant)
+            and parent.comparators[0].value is True
+            and any(child is call for child in ast.walk(parent.left))
+        ):
+            # 'is not None' and comparisons against numeric thresholds need
+            # not enforce a boolean decision. Support the exact True shape.
+            return False
+        parent = parents.get(parent)
     if isinstance(parent, ast.Assert):
-        return True
+        return any(child is call for child in ast.walk(parent.test))
     if isinstance(parent, (ast.Return, ast.If, ast.While)):
         return True
     if isinstance(parent, (ast.Assign, ast.AnnAssign)):
@@ -2093,6 +2913,85 @@ def _assigned_expression_before(
     return max(candidates, default=(-1, None), key=lambda item: item[0])[1]
 
 
+@dataclass(frozen=True)
+class _ArgumentOrigin:
+    expression: ast.AST
+    function: ast.FunctionDef | ast.AsyncFunctionDef
+    before_line: int
+    bindings: Mapping[str, "_ArgumentOrigin"] | None = None
+
+
+def _expanded_keyword_mapping(expression, function, source_functions, before_line,
+                              bindings=None, seen=frozenset()):
+    """Expand finite dictionaries/unique helper returns without executing code.
+
+    Preserve the origin of each field: one real observation must not bless a
+    fabricated sibling. Mutated mappings, ambiguous helpers and cycles fail closed.
+    """
+    if len(seen) >= 24:
+        return None
+    key = (id(function), id(expression))
+    if key in seen:
+        return None
+    seen = seen | {key}
+    if isinstance(expression, ast.Await):
+        return _expanded_keyword_mapping(expression.value, function, source_functions, before_line, bindings, seen)
+    if isinstance(expression, ast.Name):
+        flow = Flow(function, before_line)
+        if expression.id in flow.mutated:
+            return None
+        value = flow.single_definition(expression.id)
+        if value is not None:
+            return _expanded_keyword_mapping(value, function, source_functions,
+                getattr(value, 'lineno', before_line), bindings, seen)
+        if expression.id in (bindings or {}):
+            origin = bindings[expression.id]
+            return _expanded_keyword_mapping(origin.expression, origin.function,
+                source_functions, origin.before_line, origin.bindings, seen)
+        return None
+    if isinstance(expression, ast.Dict):
+        result = {}
+        for key_node, value in zip(expression.keys, expression.values):
+            if key_node is None:
+                expanded = _expanded_keyword_mapping(value, function, source_functions, before_line, bindings, seen)
+                if expanded is None:
+                    return None
+                result.update(expanded)
+            elif isinstance(key_node, ast.Constant) and isinstance(key_node.value, str):
+                result[key_node.value] = _ArgumentOrigin(value, function, before_line, bindings)
+            else:
+                return None
+        return result
+    if isinstance(expression, ast.Call) and isinstance(expression.func, ast.Name):
+        helpers = {id(helper): helper for by_name in source_functions.values()
+                   for name, helper in by_name.items() if name == expression.func.id}
+        if len(helpers) != 1:
+            return None
+        helper = next(iter(helpers.values()))
+        if isinstance(helper, ast.AsyncFunctionDef) and not any(
+            isinstance(item, ast.Await) and item.value is expression
+            for item in ast.walk(function)
+        ):
+            return None
+        returns = [item for item in ast.walk(helper) if isinstance(item, ast.Return)]
+        if len(returns) != 1 or returns[0].value is None:
+            return None
+        parameters = [*helper.args.posonlyargs, *helper.args.args]
+        supplied = {parameter.arg: _ArgumentOrigin(value, function, before_line, bindings)
+                    for parameter, value in zip(parameters, expression.args)}
+        for keyword in expression.keywords:
+            if keyword.arg is None:
+                expanded = _expanded_keyword_mapping(keyword.value, function, source_functions, before_line, bindings, seen)
+                if expanded is None:
+                    return None
+                supplied.update(expanded)
+            else:
+                supplied[keyword.arg] = _ArgumentOrigin(keyword.value, function, before_line, bindings)
+        return _expanded_keyword_mapping(returns[0].value, helper, source_functions,
+            returns[0].lineno, supplied, seen)
+    return None
+
+
 def _expression_has_runtime_evidence(
     expression: ast.AST,
     *,
@@ -2102,6 +3001,7 @@ def _expression_has_runtime_evidence(
     ],
     before_line: int,
     seen_names: frozenset[str] = frozenset(),
+    parameter_bindings: Mapping[str, _ArgumentOrigin] | None = None,
 ) -> bool:
     """Trace an argument back to DUT/simulator evidence instead of its name.
 
@@ -2114,13 +3014,20 @@ def _expression_has_runtime_evidence(
     if _is_literal_expression(expression):
         return False
     if isinstance(expression, ast.Name):
-        if expression.id == "dut":
-            return True
-        if expression.id in seen_names:
+        name_key = f"{id(containing_function)}:{expression.id}"
+        if name_key in seen_names:
             return False
         assigned = _assigned_expression_before(
             containing_function, expression.id, before_line
         )
+        if assigned is None and expression.id in (parameter_bindings or {}):
+            origin = parameter_bindings[expression.id]
+            return _expression_has_runtime_evidence(origin.expression,
+                containing_function=origin.function, source_functions=source_functions,
+                before_line=origin.before_line, seen_names=seen_names | {name_key},
+                parameter_bindings=origin.bindings)
+        if expression.id == "dut" and assigned is None:
+            return True
         if assigned is None:
             return False
         return _expression_has_runtime_evidence(
@@ -2128,7 +3035,8 @@ def _expression_has_runtime_evidence(
             containing_function=containing_function,
             source_functions=source_functions,
             before_line=getattr(assigned, "lineno", before_line),
-            seen_names=seen_names | {expression.id},
+            seen_names=seen_names | {name_key},
+            parameter_bindings=parameter_bindings,
         )
     if isinstance(expression, ast.Attribute):
         return _expression_has_runtime_evidence(
@@ -2137,6 +3045,7 @@ def _expression_has_runtime_evidence(
             source_functions=source_functions,
             before_line=before_line,
             seen_names=seen_names,
+            parameter_bindings=parameter_bindings,
         )
     if isinstance(expression, ast.Subscript):
         return _expression_has_runtime_evidence(
@@ -2145,6 +3054,7 @@ def _expression_has_runtime_evidence(
             source_functions=source_functions,
             before_line=before_line,
             seen_names=seen_names,
+            parameter_bindings=parameter_bindings,
         )
     if isinstance(expression, ast.Await):
         return _expression_has_runtime_evidence(
@@ -2153,6 +3063,7 @@ def _expression_has_runtime_evidence(
             source_functions=source_functions,
             before_line=before_line,
             seen_names=seen_names,
+            parameter_bindings=parameter_bindings,
         )
     if isinstance(expression, ast.Call):
         values = [*expression.args, *(item.value for item in expression.keywords)]
@@ -2163,6 +3074,7 @@ def _expression_has_runtime_evidence(
                 source_functions=source_functions,
                 before_line=before_line,
                 seen_names=seen_names,
+                parameter_bindings=parameter_bindings,
             )
             for value in values
         ):
@@ -2188,6 +3100,7 @@ def _expression_has_runtime_evidence(
             source_functions=source_functions,
             before_line=before_line,
             seen_names=seen_names,
+            parameter_bindings=parameter_bindings,
         )
         for child in ast.iter_child_nodes(expression)
     )
@@ -2228,7 +3141,25 @@ def _call_has_runtime_evidence(
         else:
             non_runtime_observations.append(formal or f"positional[{index}]")
     for keyword in call.keywords:
-        if keyword.arg is None or keyword.arg in declared_parameters:
+        if keyword.arg is None:
+            expanded = _expanded_keyword_mapping(keyword.value, containing_function,
+                source_functions, getattr(call, 'lineno', 10**9))
+            if expanded is None:
+                non_runtime_observations.append('**unresolved_mapping')
+                continue
+            for name, origin in expanded.items():
+                if name in declared_parameters:
+                    continue
+                if name == 'dut':
+                    dynamic = dynamic or _function_directly_observes_dut(implementation)
+                elif _expression_has_runtime_evidence(origin.expression,
+                        containing_function=origin.function, source_functions=source_functions,
+                        before_line=origin.before_line, parameter_bindings=origin.bindings):
+                    dynamic = True
+                else:
+                    non_runtime_observations.append(name)
+            continue
+        if keyword.arg in declared_parameters:
             continue
         if keyword.arg == "dut":
             # Passing the handle is evidence only if the implementation actually
@@ -2315,6 +3246,107 @@ def _reachable_test_symbols(sources: Mapping[str, str]) -> set[str]:
     return reachable
 
 
+def _trusted_component_delegations(sources: Mapping[str, str], declared: set[str]) -> set[str]:
+    """Recognize only tested catalog composites, never a generated claim."""
+    from multigent.verifier_tool.components.registry import load_component_catalog, component_call_contract
+    from multigent.verifier_tool.components.interfaces import ABI_DELEGATED_COMPONENTS
+
+    reachable = _reachable_test_symbols(sources)
+    result: set[str] = set()
+    for spec in load_component_catalog():
+        delegates = ABI_DELEGATED_COMPONENTS.get(spec.abi, ())
+        if not delegates or spec.id not in declared or spec.symbol_name not in reachable:
+            continue
+        calls = _extension_symbol_calls(sources, spec.symbol_name)
+        if not calls or any(not isinstance(call.func, ast.Name) for call, _, _ in calls):
+            # An unrelated object's method with the same suffix is not this
+            # imported composite, even if its argument list happens to match.
+            continue
+        imported, shadowed = False, False
+        for source in sources.values():
+            try:
+                tree = ast.parse(source)
+            except SyntaxError:
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom):
+                    for alias in node.names:
+                        if alias.name == "*":
+                            shadowed = True
+                        if (alias.asname or alias.name) == spec.symbol_name:
+                            if node in tree.body and node.module in {spec.module_name, "multigent.verifier_tool"} and alias.name == spec.symbol_name:
+                                imported = True
+                            else:
+                                shadowed = True
+                elif isinstance(node, ast.Import):
+                    if any((alias.asname or alias.name.split('.')[0]) == spec.symbol_name for alias in node.names):
+                        shadowed = True
+                elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)) and node.id == spec.symbol_name:
+                    shadowed = True
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == spec.symbol_name:
+                    shadowed = True
+                elif isinstance(node, ast.arg) and node.arg == spec.symbol_name:
+                    shadowed = True
+        component = {**spec.as_dict(), "call_contract": component_call_contract(spec)}
+        if imported and not shadowed and not _component_invocation_errors(sources, component):
+            result.update(delegates)
+    return result
+
+
+def _known_component_signature_errors(sources: Mapping[str, str]) -> list[str]:
+    """Check imported helper signatures even when reuse metadata omits them.
+
+    Semantic ownership checks still run separately; no generated code executes.
+    This closes a TypeError-level false approval for an undeclared helper call.
+    """
+    from multigent.verifier_tool.components.registry import load_component_catalog, component_call_contract
+    errors = []
+    parsed_sources = {}
+    for path, content in sources.items():
+        try:
+            tree = ast.parse(content)
+        except SyntaxError:
+            continue
+        imports = [(statement.module, alias.name, alias.asname or alias.name)
+                   for statement in tree.body if isinstance(statement, ast.ImportFrom)
+                   for alias in statement.names]
+        shadowed = {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+        shadowed.update(n.arg for n in ast.walk(tree) if isinstance(n, ast.arg))
+        shadowed.update(n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))
+        called = {n.func.id for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        parsed_sources[path] = tree, imports, shadowed, called
+    for spec in load_component_catalog():
+        rewritten = dict(sources)
+        seen = False
+        for path, (tree, imports, shadowed, called) in parsed_sources.items():
+            aliases = {alias for module, name, alias in imports
+                       if name == spec.symbol_name and module in {spec.module_name, "multigent.verifier_tool"}
+                       and alias not in shadowed and alias in called}
+            if not aliases:
+                continue
+            seen = True
+            if aliases == {spec.symbol_name}:
+                continue  # Exact spelling needs neither a tree copy nor unparse.
+
+            class NormalizeCalls(ast.NodeTransformer):
+                def visit_Call(self, node):
+                    self.generic_visit(node)
+                    if isinstance(node.func, ast.Name) and node.func.id in aliases:
+                        node.func.id = spec.symbol_name
+                    return node
+
+            rewritten[path] = ast.unparse(NormalizeCalls().visit(deepcopy(tree)))
+        if seen:
+            call_contract = {**component_call_contract(spec), "semantic_constraints": {}}
+            invocation_errors = _component_invocation_errors(rewritten, {
+                "id": "api." + spec.id, "entrypoint": spec.entrypoint, "call_contract": call_contract,
+            })
+            errors.extend(error + "; expected signature: " + str(call_contract.get("signature", spec.entrypoint))
+                          + "; invocation: " + str(call_contract.get("invocation_template", spec.symbol_name))
+                          for error in invocation_errors)
+    return sorted(set(errors))
+
+
 def validate_verifier_extension_bundles(
     architecture: Mapping[str, Any],
     bundles: object,
@@ -2322,6 +3354,7 @@ def validate_verifier_extension_bundles(
     source_files: Sequence[Mapping[str, Any]] = (),
     interface: Mapping[str, Any] | None = None,
     require_runtime_evidence: bool = False,
+    review_notes: list[str] | None = None,
 ) -> list[str]:
     """Require exactly one normalized implementation bundle per request.
 
@@ -2446,7 +3479,23 @@ def validate_verifier_extension_bundles(
     source_symbols = _python_symbols(sources)
     source_values = _python_module_values(sources)
     source_functions = _python_function_nodes(sources)
+    from multigent.verifier_tool.components.local import validate_local_component_sources, ComponentExtensionError
+    try:
+        local_replacements = {item['replaces']: item for item in validate_local_component_sources(sources)
+                              if item.get('replaces')}
+    except ComponentExtensionError as exc:
+        errors.append(f'Invalid local component wiring: {exc}')
+        local_replacements = {}
+    if require_runtime_evidence:
+        errors.extend(_known_component_signature_errors(sources))
     reachable_test_symbols = _reachable_test_symbols(sources)
+    coverage_owners: dict[str, set[str]] = {}
+    for bundle in bundles:
+        if isinstance(bundle, Mapping):
+            implementation = bundle.get('coverage', {}).get('implementation', {})
+            name = str(implementation.get('symbol', ''))
+            if name:
+                coverage_owners.setdefault(name, set()).add(str(bundle.get('request_id', '')))
     for index, item in enumerate(bundles):
         if not isinstance(item, Mapping):
             continue
@@ -2472,8 +3521,9 @@ def validate_verifier_extension_bundles(
             declared_helpers = set(
                 map(str, item.get("reuse", {}).get("helpers", []))
             )
+            delegated_ids = _trusted_component_delegations(sources, declared_helpers)
             missing_component_ids = sorted(
-                set(required_components) - declared_helpers
+                set(required_components) - declared_helpers - delegated_ids - set(local_replacements)
             )
             if missing_component_ids:
                 errors.append(
@@ -2482,6 +3532,10 @@ def validate_verifier_extension_bundles(
                     "reuse those exact catalog IDs and implement only the residual"
                 )
             for component_id in sorted(set(required_components) & declared_helpers):
+                if component_id in local_replacements:
+                    continue  # Explicit same-role implementation, not claimed builtin reuse.
+                if component_id in delegated_ids:
+                    continue
                 component = required_components[component_id]
                 entrypoint = str(component.get("entrypoint", ""))
                 symbol = entrypoint.rsplit(":", 1)[-1]
@@ -2495,7 +3549,7 @@ def validate_verifier_extension_bundles(
                     errors.extend(
                         f"feature_extensions[{index}] {message}"
                         for message in _component_invocation_errors(
-                            sources, component
+                            sources, component, interface
                         )
                     )
                     if interface is not None:
@@ -2505,6 +3559,19 @@ def validate_verifier_extension_bundles(
                                 sources, interface, component
                             )
                         )
+            # Optional claimed reuse still has a normative ABI. It must not
+            # escape call validation merely because exact resolution required
+            # a different component type/direction (e.g. a sink used to retire
+            # the job of an input-channel extension).
+            from multigent.verifier_tool.components.registry import load_component_catalog, component_call_contract
+            for spec in load_component_catalog():
+                if spec.id in declared_helpers and spec.id not in required_components and spec.id not in local_replacements:
+                    errors.extend(
+                        f"feature_extensions[{index}] {message}"
+                        for message in _component_invocation_errors(
+                            sources, {**spec.as_dict(), "call_contract": component_call_contract(spec)}, interface
+                        )
+                    )
         temporal_request = _request_requires_temporal_evidence(request)
         stimulus_branch = item.get("stimulus", {})
         stimulus_implementation = (
@@ -2529,6 +3596,7 @@ def validate_verifier_extension_bundles(
             require_runtime_evidence
             and interface is not None
             and stimulus_symbol
+            and stimulus_symbol in reachable_test_symbols
             and not _temporal_test_starts_clock_or_campaign(
                 sources, stimulus_symbol
             )
@@ -2576,15 +3644,26 @@ def validate_verifier_extension_bundles(
                 )
             elif implementation.get("kind") in {"verifier_python", "protocol_driver"}:
                 node = source_functions.get(path, {}).get(symbol)
-                if node is not None and branch_name == "assertion" and not _assertion_has_observable_decision(node):
+                if node is not None and branch_name in {"assertion", "coverage"}:
+                    tautologies = _tautological_equalities(node)
+                    if tautologies:
+                        errors.append(
+                            f"feature_extensions[{index}].{branch_name} symbol {symbol!r} "
+                            f"contains tautological self-equality at line(s) {tautologies}; "
+                            "compare independent expected/observed values or distinct temporal samples"
+                        )
+                if node is not None and branch_name == "assertion" and not _assertion_has_observable_decision(node, source_functions.get(path, {})):
                     errors.append(
                         f"feature_extensions[{index}].assertion symbol {symbol!r} "
                         "has no observable decision; a no-op/return-None checker is invalid"
                     )
-                elif node is not None and branch_name == "coverage" and not _coverage_is_data_dependent(node):
+                elif node is not None and branch_name == "coverage" and not _coverage_is_data_dependent(
+                        node, source_functions.get(path, {}),
+                        frozenset(map(str, branch.get('parameters', {})))):
                     errors.append(
                         f"feature_extensions[{index}].coverage symbol {symbol!r} "
-                        "returns no data-dependent sample; constant coverage is invalid"
+                        "has no statically recognized data-dependent sample; constant coverage is invalid, "
+                        "but unrecognized dataflow also requires review"
                     )
                 elif node is not None and branch_name == "stimulus" and not _stimulus_is_executable(node):
                     errors.append(
@@ -2623,12 +3702,14 @@ def validate_verifier_extension_bundles(
                                 for scenario in branch.get("scenarios", [])
                                 if isinstance(scenario, Mapping)
                             ],
+                            sources=sources,
                         )
                         if missing_scenarios:
                             errors.append(
                                 f"feature_extensions[{index}].stimulus symbol {symbol!r} "
-                                f"never executes declared scenario(s) {missing_scenarios} "
-                                "with their exact parameter values"
+                                f"has no statically resolved call for declared scenario(s) {missing_scenarios} "
+                                "with their exact parameter values; unresolved dynamic forwarding "
+                                "is not proof that runtime execution is absent"
                             )
                     call_evidence = [
                         _call_has_runtime_evidence(
@@ -2653,15 +3734,18 @@ def validate_verifier_extension_bundles(
                             f"feature_extensions[{index}].{branch_name} symbol {symbol!r} "
                             "is not called with simulator-derived evidence"
                             + (
-                                f"; fabricated literal observation or non-simulator-derived "
-                                f"argument(s)={literal_names}"
+                                f"; possible fabricated literal observation, unproven runtime "
+                                f"value, or undeclared expectation/configuration parameter; "
+                                f"unproven argument(s)={literal_names}. This static finding "
+                                "alone does not decide which; declare independent knobs "
+                                "in branch parameters, never relabel fabricated observations"
                                 if literal_names else ""
                             )
                         )
                     if (
                         branch_name in {"assertion", "coverage"}
                         and temporal_request
-                        and not _function_has_temporal_state(node)
+                        and not _function_has_temporal_state(node, sources, frozenset(declared_parameters))
                         and not any(
                             _call_supplies_temporal_trace(call)
                             for call, _, _ in calls
@@ -2676,8 +3760,15 @@ def validate_verifier_extension_bundles(
                     if (
                         branch_name == "stimulus"
                         and temporal_request
+                        # A temporal ordering requirement need not expose a
+                        # tunable delay (e.g. accepted command -> poll -> read).
+                        # Enforce declared scheduling configuration, but do not
+                        # require inventing a parameter for a fixed sequence.
+                        # Executable work and actual driving remain separate
+                        # mandatory guards below.
+                        and bool(_schedule_parameter_names(declared_parameters))
                         and not _temporal_stimulus_uses_schedule_parameter(
-                            node, declared_parameters
+                            node, _schedule_parameter_names(declared_parameters)
                         )
                     ):
                         errors.append(
@@ -2762,7 +3853,7 @@ def validate_verifier_extension_bundles(
                             )
                         if (
                             temporal_request
-                            and not _coverage_consumer_requires_temporal_trigger(node, calls)
+                            and not _coverage_consumer_requires_temporal_trigger(node, calls, frozenset(declared_parameters))
                         ):
                             errors.append(
                                 f"feature_extensions[{index}].coverage symbol {symbol!r} "
@@ -2779,6 +3870,8 @@ def validate_verifier_extension_bundles(
                                 function,
                                 parents,
                                 str(item.get("request_id", "")),
+                                sources,
+                                coverage_owners,
                             )
                         ]
                         if unrecorded_calls:
@@ -2799,6 +3892,18 @@ def validate_verifier_extension_bundles(
                 f"feature_extensions[{index}] must use distinct Verifier Python symbols "
                 "for assertion, coverage, and stimulus"
             )
+    from multigent.verifier_tool.static_review import partition_static_findings, literal_only_return
+    errors = partition_static_findings(errors, review_notes)
+    # Reject only demonstrated constant stubs, not failed attempts to prove
+    # arbitrary Python's dataflow. Helpers/callbacks remain semantic review work.
+    for index, bundle in enumerate(bundles):
+        if not isinstance(bundle, Mapping):
+            continue
+        for branch_name in ('assertion', 'coverage'):
+            implementation = bundle.get(branch_name, {}).get('implementation', {})
+            node = source_functions.get(str(implementation.get('file', '')), {}).get(str(implementation.get('symbol', '')))
+            if node is not None and literal_only_return(node) is not None:
+                errors.append(f"feature_extensions[{index}].{branch_name} is a provably constant implementation; implement an evidence-dependent property")
     return errors
 
 
@@ -2815,11 +3920,14 @@ def build_feature_extension_manifest(
     qualification stage, but it never mutates or promotes a pool entry.
     """
 
+    review_notes: list[str] = []
     errors = validate_verifier_extension_bundles(
         architecture,
         bundles,
         source_files=source_files,
         interface=interface,
+        require_runtime_evidence=True,
+        review_notes=review_notes,
     )
     if errors:
         raise FeatureExtensionError("; ".join(errors))
@@ -2850,10 +3958,16 @@ def build_feature_extension_manifest(
         for item in (resolved_reuse or {}).get("entries", [])
         if isinstance(item, Mapping)
     }
+    from multigent.verifier_tool.components.local import validate_local_component_sources
+    registered_components = validate_local_component_sources({str(item['path']): str(item['content'])
+        for item in source_files if isinstance(item, Mapping) and 'path' in item and 'content' in item})
+    contract_local_components.extend({**item, 'scope': 'contract_local_only',
+        'promotion': 'not_implemented'} for item in registered_components)
     return {
         "schema_version": 1,
         "status": "contract_local_only",
         "promotion": "not_implemented",
+        "static_review_advisories": review_notes,
         **(
             {"resolved_tool_owned_reuse": resolved_reuse}
             if resolved_reuse is not None
@@ -2885,17 +3999,35 @@ def build_feature_extension_manifest(
 def render_requested_extension_worklist(
     architecture: Mapping[str, Any],
     interface: Mapping[str, Any] | None = None,
+    *,
+    rag_enabled: bool = True,
+    domains: Sequence[str] | None = None,
+    retrieval_phase: str = "initial",
 ) -> str:
     """Render exact work items so the Verifier does not redo supported siblings."""
 
     requests = extension_requests(architecture)
+    if not isinstance(rag_enabled, bool):
+        raise ValueError("rag_enabled must be a boolean")
+    if retrieval_phase not in {"initial", "repair"}:
+        raise ValueError("Unknown retrieval phase")
+    if domains is not None:
+        if set(domains) - {"protocol", "lifecycle", "operation"}:
+            raise ValueError("Unknown extension generation domain")
+        requests = [r for r in requests if r["domain"] in domains]
     if not requests:
         return "No contract-local verification extensions were requested. Emit feature_extensions: []."
     from multigent.verifier_tool.extensions.retrieval import (
         retrieve_extension_analogues,
     )
 
-    retrieved_by_request = retrieve_extension_analogues(architecture, interface)
+    # OFF is a real retrieval ablation: don't load/index/query the corpus.
+    # Exact reuse and component resolution below are intentionally unchanged.
+    retrieval_architecture = {**architecture, "verification_extensions": requests}
+    retrieved_by_request = (
+        retrieve_extension_analogues(retrieval_architecture, interface)
+        if rag_enabled and retrieval_phase == "initial" else {}
+    )
     resolved_by_request: dict[str, Mapping[str, Any]] = {}
     components_by_request: dict[str, Mapping[str, Any]] = {}
     if interface is not None:
@@ -2908,7 +4040,9 @@ def render_requested_extension_worklist(
             for item in resolved.get("entries", [])
             if isinstance(item, Mapping)
         }
-        resolved_components = resolve_extension_components(architecture, interface)
+        resolved_components = resolve_extension_components(
+            architecture, interface, references_per_type=2 if rag_enabled and retrieval_phase == "initial" else 0,
+        )
         components_by_request = {
             str(item.get("request_id", "")): item
             for item in resolved_components.get("entries", [])
@@ -3012,10 +4146,18 @@ Request schema:
 """
 
 
-def render_extension_authoring_guide() -> str:
+def render_extension_authoring_guide(*, rag_enabled: bool = True) -> str:
     """Tell Verifier how to answer exact requests using existing implementations."""
 
+    if not isinstance(rag_enabled, bool):
+        raise ValueError("rag_enabled must be a boolean")
     examples = EXAMPLES_PATH.read_text(encoding="utf-8").rstrip()
+    retrieval_guidance = """Use any supplied ``retrieved_analogues`` as checker, sampler and strategy
+references, not as replacement requirements. Frozen request semantics remain
+authoritative. Exact deterministic component reuse remains mandatory."""
+    component_reference_guidance = """Entries under ``related_component_references`` are read-only analogies: use their
+structure when useful, but do not claim or call them unless the frozen target
+actually satisfies their manifest requirements."""
     return f"""VERIFICATION FEATURE EXTENSION AUTHORING
 =========================================
 Use this only for Architect requests in architecture_contract.verification_extensions.
@@ -3023,13 +4165,75 @@ One request describes meaning; one Verifier feature_extensions bundle supplies t
 contract-local implementation. Never edit verifier_tool or claim the bundle is a pool
 entry. Reuse existing helpers and feature shapes before writing Python.
 
-The exact worklist includes structure-aware ``retrieved_analogues`` from the
-same-domain checked-in pools. Use them as RAG references for checker, sampler,
-and strategy shape, not as replacement requirements. A retrieved analogue never
-overrides the frozen request. Evidence passed to an extension assertion or coverage
+{retrieval_guidance}
+Evidence passed to an extension assertion or coverage
 classifier must be collected from the running DUT or driver monitor. A Python trace
 reconstructed from expected inputs or scenario labels is expected evidence, not
 observed evidence, even when it resembles a retrieved trace-based feature.
+
+COMMON EXECUTABLE EVIDENCE BRIDGE
+--------------------------------
+For one rising-edge clock domain, prefer the protocol-independent public-port
+recorder over inventing a protocol-event accessor or a nested mutable trace:
+
+    from multigent.verifier_tool import (
+        capture_public_port_trace, execute_checked_ready_valid_job,
+    )
+
+    # In an independently clocked/reset @contract_coverage test:
+    evidence = await capture_public_port_trace(
+        dut, <exact clock_name>, CONTRACT_SIGNAL_NAMES,
+        extension_stimulus(dut, ...),
+        timeout_cycles=<finite stimulus plus tail budget>, tail_cycles=3,
+    )
+    trace = evidence["cycle_trace"]
+    # Each item is a flat {{exact_signal_name: raw_unsigned_integer}} sample
+    # BEFORE the accepting rising edge. Read exact names from the contract.
+    # No synthetic 'accepted', 'triggered' or 'cmd_hs' fields are supplied.
+    assert extension_assertion(trace, ...) is True
+    hits = extension_coverage(trace, ...)
+    # No assertion that a runtime bin was hit: retain misses for stimulus feedback.
+    _contract_record_extension_coverage(<exact request_id>, hits)
+
+The recorder starts BEFORE the unstarted stimulus coroutine, finishes after the
+specified tail, propagates failures, and times out instead of returning a partial
+success. It needs no _contract_protocol_event_transaction binding. For multiple
+independent clocks use the exact compiled multi-binding recorder instead.
+
+Within extension_stimulus, a supported serialized ready/valid operation can be
+activated without rebuilding its oracle/driver/ledger path:
+
+    operation = next(op for op in CONTRACT_OPERATION_METADATA["operations"]
+                     if op["operation_name"] == <exact operation_name>)
+    await execute_checked_ready_valid_job(
+        dut, <exact clock_name>, operation, <canonical input objects>,
+        timeout_cycles=<finite bound>,
+        first_input_lead_cycles=<0 or requested pre-command input lead>,
+        output_stall_cycles=<0 or requested output stall>,
+    )
+
+This helper already checks accepted outputs against the golden, waits for REAL
+completion, and records the complete job. Do not record that job a second time.
+Declare reuse.helpers=["lifecycle.driver.checked_ready_valid_job"] for this
+composite (plus any other helpers actually used). Its exact unshadowed import
+delegates the required source/sink/accepted-command primitives; you need not
+call those again solely to satisfy reuse. For the recorder, declare
+"protocol.monitor.public_port_trace". Other helper IDs remain as resolved.
+Collecting the last output is NOT completion: manually composed jobs must await
+the contract-defined completion event before checked-job recording. For other
+interfaces use their normative APIs; this helper is ready_valid-only. Neither
+helper starts Clock or reset. The residual still owns its requested assertion,
+legal bins, trigger checks, and parameter-shaped schedule. Do not fill unsupported
+residual semantics with generic activity assertions.
+
+Keep one compact reference ownership marker file when the base golden is
+code-owned: reference_files must not be empty. A code-owned base needs only its
+compact test carrier; do not duplicate its complete manual regression. Add only
+the independently clocked/reset residual test and list both modules if separate.
+All declared extension bins are required on pristine legal RTL. Do not declare
+violation/timeout/early-drop bins that require a broken DUT to hit; those are
+negative diagnostics, not required legal coverage. Never award legal coverage
+for an unobserved trigger or empty trace.
 
 Emit feature_extensions=[] when there are no requests. When requests exist, implement
 only those missing features: supported sibling protocol, lifecycle, and operation
@@ -3050,20 +4254,34 @@ simulator-derived evidence, pass its returned bin-name collection to
 ``_contract_record_extension_coverage(<exact request_id>, hits)``. The trusted
 runtime rejects undeclared bin names and adds every declared extension bin to the
 same required coverage denominator as built-in protocol, lifecycle, and operation
-bins. A local ``assert '<bin>' in hits`` is useful but does not by itself record
-functional coverage.
+bins. Pure predicate self-checks and solver witnesses do not record DUT coverage.
+Missing runtime hits remain stimulus feedback, not correctness assertions.
 
 Before writing source, construct this mechanical checklist from the exact request:
 - ``bindings`` contains every ``required_observations[].name`` as an exact key;
 - assertion, coverage, and stimulus name three distinct module-level functions;
 - each branch declares only parameters its own function actually consumes (do not
   copy all request parameters into every branch);
+- independent reference/configuration arguments (for example expected_payloads)
+  belong in that branch's parameters, not in its observed-evidence arguments;
+  their defaults are independent reference values, and calls may supply another
+  independently selected value. Never relabel a required observation as configuration;
 - each declared scenario is called with its exact parameter values;
+- scenario parameters are actual keyword arguments of the named stimulus
+  function, not a description of how its caller prepared the inputs. If the
+  function accepts an explicit input sequence, bind that sequence; if it accepts
+  a seed/count, implement those arguments and call it with those exact values;
+- invoke each branch's named function. Similar classifiers are not interchangeable:
+  record the bins returned by that branch's own coverage function under its exact
+  request ID. Target every declared legal bin and retain any missing hits;
+- when one job supplies evidence for multiple requests, reuse its actual stimulus
+  implementation in their manifests. Do not declare uncalled wrapper symbols or
+  rerun the job merely to satisfy metadata;
 - one reachable cocotb test starts a free-running Clock for every independently
   driven clock signal used by that test (directly or through a reachable helper),
   starts any temporal observer before the stimulus, awaits the stimulus, asserts the
-  assertion result, consumes the coverage result, and requires at least one exact
-  declared bin name. Importing Clock or only awaiting RisingEdge starts no clock.
+  assertion result, consumes and records the coverage result (even if empty).
+  Importing Clock or only awaiting RisingEdge starts no clock.
 Treat this checklist as a pre-return gate, not as optional guidance.
 The observation names are semantic evidence requirements, not Architect-owned Python
 types or trace schemas. Define the local record/list shape yourself from the frozen
@@ -3075,15 +4293,16 @@ required observation names. Missing Python field names for such local records is
 Verifier implementation task and never an ARCHITECTURE_CONFLICT.
 When ``protocol.monitor.contract_event_trace`` appears in
 ``required_reuse_component_ids``, do not hand-write that recorder. Import and call
-its normative ``capture_protocol_event_trace`` entrypoint around the extension
-stimulus. The mechanical shape is::
+its normative plural ``capture_protocol_event_traces`` entrypoint around the
+extension stimulus. Even one binding is passed in a named mapping::
 
     profile, transaction = _contract_protocol_event_transaction(<exact names>)
-    evidence = await capture_protocol_event_trace(
-        dut, profile, transaction,
+    evidence_by_binding = await capture_protocol_event_traces(
+        dut, {{"source": (profile, transaction)}},
         extension_stimulus(dut, ...),
         signal_names=CONTRACT_SIGNAL_NAMES,
     )
+    evidence = evidence_by_binding["source"]
     assert extension_assertion(
         cycle_trace=evidence["cycle_trace"],
         transaction_trace=evidence["transaction_trace"], ...
@@ -3120,6 +4339,22 @@ clocks. Consume the appropriate ``evidence_by_binding`` entries in the residual
 checker and classifier. Creating an unused destination trace, or executing the
 same stimulus sequentially for source and destination traces, is invalid.
 
+Do not confuse the two recorder ABIs. ``capture_public_port_trace`` returns flat
+signal dictionaries. In contrast, each ``capture_protocol_event_traces`` binding
+returns ``cycle_trace`` records with ``cycle``, ``signals``, and ``events``;
+read a port as ``sample["signals"][<exact port>]``, never ``sample.get(<port>, 0)``.
+Its ``transaction_trace`` contains accepted event records with ``cycle``,
+``event``, and ``signals``. Never silently default a missing signal to zero: a
+misspelled field must fail, not turn into apparently valid idle evidence.
+
+For transport/forwarding contracts, preselect independent responder data and
+error values before driving the destination, then compare accepted source
+responses against those values AND the observed matching destination completion.
+This is an independent transport oracle; no address-to-data function in the RTL
+contract is needed. Deriving the expected value from the observed source response
+would instead be circular. Scenario labels alone prove neither correspondence
+nor wait/reset/error coverage.
+
 Replace every placeholder with exact frozen values. The test still starts the
 clock and any required sink/memory responder. Declare only the branch parameters
 actually accepted and used by that branch. The collector proves provenance; it
@@ -3140,11 +4375,12 @@ than inventing a separate trace format or delaying observation until after traff
             profile, transaction = _contract_protocol_event_transaction(
                 <profile_name>, <transaction_name>
             )
-            evidence = await capture_protocol_event_trace(
-                dut, profile, transaction,
+            evidence_by_binding = await capture_protocol_event_traces(
+                dut, {{"source": (profile, transaction)}},
                 extension_stimulus(dut, <only stimulus parameters>),
                 signal_names=CONTRACT_SIGNAL_NAMES,
             )
+            evidence = evidence_by_binding["source"]
             decision = extension_assertion(
                 cycle_trace=evidence["cycle_trace"],
                 transaction_trace=evidence["transaction_trace"],
@@ -3158,8 +4394,7 @@ than inventing a separate trace format or delaying observation until after traff
                 <only coverage parameters>,
             )
             _contract_record_extension_coverage(<exact request id>, hits)
-            # PROTOCOL ASSERTION [<request id>.coverage]
-            assert <exact declared positive bin> in hits
+            # Missing runtime hits are not correctness-assertion failures.
             _contract_record_checked_stimulus(
                 "directed",
                 {{"scenario": <literal scenario>}},
@@ -3182,8 +4417,9 @@ both enforce, for example ``ok, errors = check(trace); assert ok, '; '.join(erro
 return True``, followed by ``assert extension_assertion(observed_trace) is True`` in
 the reachable cocotb test. Returning ``{{"passed": ok}}`` is not itself an assertion,
 and pointing the bundle at a lower-level function whose return value the test ignores
-is also invalid. Apply the same call-graph discipline to coverage: require an exact
-declared bin and explicit nonempty/trigger evidence in the reachable test.
+is also invalid. Coverage records only bins justified by actual evidence, including
+an empty hit set. Predicate feasibility is checked separately with contract-legal
+positive and near-miss self-checks; these are not DUT coverage hits.
 
 The named implementation file is not created from the bundle. It must also appear,
 with exactly the same path, in this response's test_files or reference_model_files.
@@ -3203,8 +4439,13 @@ are allowed only for keys declared in the branch parameters.
 Every declared behavior-shaping parameter must be consumed by its executable branch;
 copying it only into YAML or assigning it to ``_`` is not an implementation. Temporal
 stimulus must use its cycle/window parameter to shape a real loop, clock wait, or
-reusable driver call, and every declared scenario must actually be invoked with its
-exact parameter values. Start a DUT-observing temporal coverage monitor concurrently
+reusable driver call. Report unexecuted scenarios as stimulus gaps, not automatic
+assertion/coverage-quality failures. Thus a tunable temporal stimulus may declare a schedule knob
+(for example ``wait_cycles``), consume it in ``ClockCycles``/``range`` or a driver
+call. Fixed contractual schedules need no invented configuration knob.
+Changing an address alone does not exercise a timing scenario. Repair the bundle's
+parameter/scenario metadata together with the executable calls when necessary.
+Start a DUT-observing temporal coverage monitor concurrently
 before the directed stimulus; observing only after the schedule completes misses the
 event. If the target is a DUT-produced output channel, also start a code-owned campaign/driver
 (or fully drive the non-target command/operand inputs) so the DUT can
@@ -3217,8 +4458,8 @@ Temporal assertion/coverage requests must use a
 simulator-derived multi-cycle trace/counter or a stateful monitor: reading VALID/READY,
 BUSY, DONE, or ERROR once cannot prove a deadline, duration, duty cycle, or recovery
 window. Coverage code must classify and return/record every exact bin name declared in
-the bundle, and a reachable test must assert that observed DUT evidence reaches a
-declared bin. Checking only the sampler's type/shape earns no credit. A generic
+the bundle when their predicates match. Do not assert that observed DUT evidence
+must reach a particular bin. Checking only the sampler's type/shape earns no credit. A generic
 ``sampled=True`` marker or raw instantaneous state is not bin coverage. These rules
 apply equally to ``verifier_python`` and ``protocol_driver`` symbols.
 
@@ -3235,14 +4476,15 @@ specifies from a reachable generated test/helper. Replace every template placeho
 with an exact frozen binding or real runtime value. Entries under
 ``pipeline_managed_reuse_component_ids`` are already installed and invoked by the
 pipeline-generated block: do not list them in ``reuse.helpers``, instantiate them,
-or duplicate their behavior. Implement only ``residual_capabilities`` locally.
-Entries under ``rag_component_references`` are read-only analogies: use their
-structure when useful, but do not claim or call them unless the frozen target
-actually satisfies their manifest requirements.
+or duplicate their automatic behavior. Pure helpers marked ``dependency_callable``
+may still be called as libraries from a local composition, without claiming
+automatic assertion/coverage credit. Implement only ``residual_capabilities`` locally.
+{component_reference_guidance}
 
 An extension branch may call and compose the helpers listed by deterministic reuse,
 but it may not claim that a helper alone is a new ``existing_primitive``. There is no
-runtime dispatch registry for such a claim. Put the residual logic in a reachable
+runtime registration implied by that feature-bundle claim. Register component
+wiring explicitly with VERIFIER_COMPONENTS when needed. Put residual logic in a reachable
 verifier_python wrapper (or a reachable protocol_driver stimulus wrapper) and call
 the reusable helper from there. This prevents an inert manifest from masquerading as
 an implemented extension.

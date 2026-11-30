@@ -1,0 +1,9 @@
+id: check.clock_driver_cleanup
+evidence: checker_counterexample
+domains: [protocol, lifecycle, operation]
+query: 'clock.{0,24}(driver|leak|cleanup)|duplicate.{0,16}(edge|clock)|task\.kill|cocotb.{0,16}clock'
+source_designs: [apbxclk, hmac_flat_wrapper, mase_rmsnorm_flat, mase_softermax_flat, obi_to_apb_flat_wrapper, rom_ctrl_fsm_flat_wrapper, wbxclk]
+applies_when: Several cocotb tests drive the same DUT clock, or public edge timestamps show overlapping clock drivers after a test boundary.
+check: Compare consecutive clock edges against the configured high and low durations across test boundaries. Keep a Clock instance per owner, start it once, call Clock.stop() in finally, and await completion of the driver task so its native clock cleanup runs.
+stimulus: Run at least two consecutive tests on the same simulator and verify that transfers in the later test are sampled once per receiving edge.
+limit: Apply the cleanup to the cocotb 2.x Clock and its owned driver task. Verify the actual edge spacing before diagnosing a protocol or data mismatch as a leaked clock.
