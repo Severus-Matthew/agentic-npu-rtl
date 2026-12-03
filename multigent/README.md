@@ -3,6 +3,9 @@
 See [the integration notes](INTEGRATION.md) for the current branch, exact changes,
 398-test validation, successful live smoke run, and deferred Vivado work.
 
+See [routing-failure recovery](docs/routing_failure_recovery.md) for handling
+illegal baseline routes, the separate implementation-repair budget, and tests.
+
 ## Live browser interface and model selection
 
 Launch on Delta (no Tk/X11/display server or additional UI dependencies needed):

@@ -23,6 +23,12 @@ def route_start(state: HardwareDesignState):
 
     if state.get("architecture_status") == "READY" and state.get("contract_review_status") != "APPROVED":
         return "contract_reviewer"
+    if state.get('architecture_status') == 'READY' and state.get('synthesis_failure'):
+        history = state.get('history', [])
+        if history and history[-1].get('stage') == 'debugger' and state.get('debugger_status') == 'REPAIR_PLAN_READY':
+            return 'rtl_generator'
+        from multigent.tools.synthesis_failure import repair_available
+        return 'debugger' if repair_available(state) else 'synthesis_repair_exhausted'
     history = state.get("history", [])
     if history and history[-1].get("status") == "ERROR" and history[-1].get("stage") in {"architect","rtl_generator","verifier","verifier_review","debugger","verification_tools"}:
         return history[-1]["stage"]
@@ -111,6 +117,8 @@ def route_after_verification(state: HardwareDesignState):
 
 
 def route_after_debugger(state: HardwareDesignState):
+    if state.get('synthesis_failure') and state.get('debugger_status') != 'REPAIR_PLAN_READY':
+        return 'final_report'
     status = state.get("debugger_status")
     if status == "VERIFICATION_REPAIR_REQUIRED":
         return "verification_repair" if _verifier_repair_available(state) else _preflight_exhaustion_route(state)

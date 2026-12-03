@@ -52,6 +52,9 @@ class HardwareDesignState(TypedDict, total=False):
     repair_plan: dict[str, Any] | None
 
     synthesis_result: dict[str, Any] | None
+    synthesis_failure: dict[str, Any] | None
+    synthesis_repair_iteration: int
+    max_synthesis_repair_iterations: int
     optimization_plan: dict[str, Any] | None
 
     repair_iteration: int

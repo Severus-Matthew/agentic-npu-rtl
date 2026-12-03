@@ -29,6 +29,7 @@
         "TIMEOUT",
         "TOOL_ERROR",
         "IMPLEMENTATION_FAILED",
+        "ROUTING_FAILED",
         "DRC_FAILED",
         "REPORT_INCOMPLETE"
       ]
