@@ -117,18 +117,21 @@ class DebuggerAgent(APIAgent):
             update.update(
                 {
                     "repair_iteration": next_repair,
-                    "rtl_task_type": "FUNCTIONAL_REPAIR",
+                    "rtl_task_type": "SYNTHESIS_REPAIR" if context.get('synthesis_failure') else "FUNCTIONAL_REPAIR",
                     "rtl_feedback": {
                         "source": "debugger",
                         "repair_iteration": next_repair,
                         "diagnosis": result["diagnosis"],
                         "repair_plan": result["repair_plan"],
                         "verification_evidence": context["verification_evidence"],
+                        "synthesis_failure": context.get('synthesis_failure'),
                         "frozen_verifier": True,
                     },
                     "needs_regression": True,
                 }
             )
+            if context.get('synthesis_failure'):
+                update['synthesis_repair_iteration'] = int(state.get('synthesis_repair_iteration', 0)) + 1
         return update
 
     @staticmethod
@@ -235,6 +238,9 @@ class DebuggerAgent(APIAgent):
         }
         if not rtl:
             raise AgentRuntimeError("Debugger requires existing RTL source")
+        if state.get('synthesis_failure'):
+            from multigent.tools.synthesis_failure import validate_failure
+            validate_failure(state['synthesis_failure'], rtl)
 
         reference_dir = WORKSPACE_ROOT / "reference"
         tests_dir = WORKSPACE_ROOT / "tests"
@@ -252,6 +258,7 @@ class DebuggerAgent(APIAgent):
             "architecture_version": int(state.get("architecture_version", 0)),
             "repair_iteration": int(state.get("repair_iteration", 0)),
             "failure_class": failure_class,
+            "synthesis_failure": state.get('synthesis_failure'),
             "verification_status": str(state.get("verification_status", "")),
             "verification_evidence": bounded_evidence(dict(evidence)),
             "failed_run_artifacts": bounded_evidence(
@@ -303,7 +310,12 @@ class DebuggerAgent(APIAgent):
         missing = sorted(required - set(context))
         if missing:
             raise AgentRuntimeError(f"Debugger context missing fields: {missing}")
-        if context["verification_status"] not in {
+        if context.get('synthesis_failure'):
+            from multigent.tools.synthesis_failure import validate_failure
+            validate_failure(context['synthesis_failure'], context['current_rtl'])
+            if context['failure_class'] != context['synthesis_failure']['failure_class']:
+                raise AgentRuntimeError('Synthesis failure classification changed')
+        elif context["verification_status"] not in {
             "COMPILE_FAILURE",
             "SIMULATION_FAILURE",
             "SIMULATION_TIMEOUT",
@@ -326,6 +338,8 @@ class DebuggerAgent(APIAgent):
         diagnosis = result["diagnosis"]
         repair_plan = result["repair_plan"]
         status = result["status"]
+        if context.get('synthesis_failure') and status == 'VERIFICATION_REPAIR_REQUIRED':
+            raise AgentRuntimeError('Implementation failures cannot authorize verifier edits')
 
         Draft202012Validator(
             json.loads(DIAGNOSIS_SCHEMA.read_text(encoding="utf-8"))
@@ -431,6 +445,11 @@ class DebuggerAgent(APIAgent):
     @staticmethod
     def _build_task(context: Mapping[str, Any]) -> str:
         serialized = yaml.safe_dump(dict(context), sort_keys=False, default_flow_style=False)
+        if context.get('synthesis_failure'):
+            serialized = ('IMPLEMENTATION FAILURE: synthesis_failure is the authoritative hash-bound physical evidence. '
+                'Earlier verification evidence is a prior PASS, not the failing stage. Diagnose routing topology; '
+                'first_divergence.cycle may be null. Preserve all engines, arithmetic, interfaces and frozen tests. '
+                'Do not request testbench edits or simulator probes. Every RTL repair requires FULL regression.\n' + serialized)
         return f"""Diagnose the deterministic RTL failure and produce a constrained repair decision.
 
 RULES

@@ -72,7 +72,11 @@ def prepare_bundle(rtl_dir: Path, output: Path, top: str, config: dict,
         f'synth_design -top {tcl_word(top)} -part {tcl_word(str(config.get("part", "CONFIGURE_PART")))} -mode out_of_context',
         f'if {{[llength [get_clocks -quiet]] == 0}} {{create_clock -name primary -period {tcl_word(str(config.get("period_ns", "CONFIGURE_PERIOD")))} [get_ports {tcl_word(str(config.get("clock_port", "CONFIGURE_CLOCK")))}]}}',
         'report_utilization -file synthesis_utilization.rpt',
-        'opt_design', 'place_design', 'phys_opt_design', 'route_design',
+        'opt_design', 'place_design', 'phys_opt_design',
+        'report_timing_summary -report_unconstrained -file pre_route_timing_summary.rpt',
+        'report_timing -max_paths 10 -path_type full_clock_expanded -file pre_route_critical_paths.rpt',
+        'report_utilization -file pre_route_utilization.rpt',
+        'route_design',
         'report_route_status -file route_status.rpt',
         'report_utilization -file utilization.rpt',
         'report_timing_summary -report_unconstrained -file timing_summary.rpt',
@@ -106,9 +110,23 @@ def prepare_bundle(rtl_dir: Path, output: Path, top: str, config: dict,
     return manifest
 
 
+class RoutingFailure(ValueError):
+    """Vivado explicitly reported an illegal route, rather than missing evidence."""
+
+
+def routing_state(bundle: Path) -> dict:
+    timing = dict(line.split('\t', 1) for line in (bundle/'timing.tsv').read_text().splitlines())
+    if any(timing.get(key) not in {'0', '1'} for key in ('routed_fully', 'routing_errors')):
+        raise ValueError('Missing/invalid routing status booleans')
+    return {key: timing[key] for key in ('routed_fully', 'routing_errors')}
+
+
 def parse_reports(bundle: Path) -> dict:
     """Fail closed on missing/unsupported report fields; never fill gaps with zero."""
     timing = dict(line.split('\t', 1) for line in (bundle/'timing.tsv').read_text().splitlines())
+    route = routing_state(bundle)
+    if route['routed_fully'] != '1' or route['routing_errors'] != '0':
+        raise RoutingFailure('Cannot establish complete error-free routing')
     result = {k: float(timing[k]) for k in ('wns_ns', 'whs_ns', 'critical_path_delay_ns')}
     if not all(math.isfinite(v) for v in result.values()):
         raise ValueError('Non-finite timing metric')
@@ -131,8 +149,6 @@ def parse_reports(bundle: Path) -> dict:
     result['area_basis'] = 'FPGA resource counts, not silicon area'
     result['vivado_version'] = timing['vivado_version']
     result['clock_count'] = int(timing['clock_count'])
-    if timing.get('routed_fully') != '1' or timing.get('routing_errors') != '0':
-        raise ValueError('Cannot establish complete error-free routing')
     result['critical_drc_count'] = int(timing['critical_drc_count'])
     if result['critical_drc_count'] < 0:
         raise ValueError('Invalid DRC count')
@@ -195,6 +211,9 @@ def run_bundle(bundle: Path, executable: str = 'vivado', timeout: int = 3600) ->
         if metrics['critical_drc_count']:
             return finish('DRC_FAILED', 'Critical implementation DRC findings')
         return finish('TIMING_FAILED' if metrics['wns_ns'] < 0 or metrics['whs_ns'] < 0 else 'PASS')
+    except RoutingFailure as exc:
+        result['metrics'] = None
+        return finish('ROUTING_FAILED', str(exc))
     except (OSError, ValueError, KeyError) as exc:
         result['metrics'] = None
         return finish('REPORT_INCOMPLETE', str(exc))

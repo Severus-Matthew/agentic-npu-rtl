@@ -4,6 +4,7 @@ from pathlib import Path
 from multigent.agents.ppa_optimizer import PPAOptimizerAgent
 from multigent.intake.request_builder import WORKSPACE_ROOT, load_frozen_architecture
 from multigent.tools.vivado import prepare_bundle, run_bundle, write_json, import_result, digest
+from multigent.tools.synthesis_failure import capture_failure, repair_available
 
 
 def synthesis_node(state):
@@ -18,11 +19,19 @@ def synthesis_node(state):
     prepare_bundle(WORKSPACE_ROOT/'rtl', bundle, state['verification_plan']['top_module'],
                    state.get('vivado_config', {}), state['verification_evidence'])
     result = run_bundle(bundle, state.get('vivado_executable','vivado'), state.get('vivado_timeout',3600))
-    return {'synthesis_result': result, 'status': 'VIVADO_'+result['status'],
+    failure = capture_failure(result)
+    if failure:
+        write_json(bundle/'repair-evidence.json', failure)
+    return {'synthesis_result': result, 'synthesis_failure': failure,
+            'failure_class': failure['failure_class'] if failure else None,
+            'needs_regression': True,
+            'status': 'SYNTHESIS_REPAIR_REQUIRED' if failure else 'VIVADO_'+result['status'],
             'history': [{'stage':'vivado', 'status':result['status'], 'bundle':str(bundle)}]}
 
 
 def route_after_synthesis(state):
+    if state.get('synthesis_failure'):
+        return 'debugger' if repair_available(state) else 'synthesis_repair_exhausted'
     return 'ppa_optimizer' if (state.get('synthesis_result') or {}).get('status') in {'PASS','TIMING_FAILED'} else 'final_report'
 
 

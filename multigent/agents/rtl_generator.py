@@ -138,6 +138,7 @@ class RTLGeneratorAgent(APIAgent):
             "verification_status": "PENDING",
             "verification_evidence": None,
             "synthesis_result": None,
+            "synthesis_failure": None,
         }
 
     @staticmethod
@@ -277,7 +278,7 @@ class RTLGeneratorAgent(APIAgent):
                     task_type=task_type,
                     feedback=authorized_feedback,
                 )
-                if task_type in {"FUNCTIONAL_REPAIR", "PPA_OPTIMIZATION"} and result["regression_required"] != "FULL":
+                if task_type in {"FUNCTIONAL_REPAIR", "SYNTHESIS_REPAIR", "PPA_OPTIMIZATION"} and result["regression_required"] != "FULL":
                     raise AgentRuntimeError(f"{task_type} RTL changes require FULL regression")
                 if task_type == "CONTRACT_FIXED" and result["regression_required"] != "FULL":
                     raise AgentRuntimeError("CONTRACT_FIXED requires full verification even when RTL is unchanged")
@@ -340,7 +341,7 @@ class RTLGeneratorAgent(APIAgent):
         if not isinstance(feedback, Mapping):
             raise AgentRuntimeError(f"{task_type} requires structured authorized feedback")
 
-        if task_type in {"FUNCTIONAL_REPAIR", "PPA_OPTIMIZATION"}:
+        if task_type in {"FUNCTIONAL_REPAIR", "SYNTHESIS_REPAIR", "PPA_OPTIMIZATION"}:
             repair_plan = feedback.get("optimization_plan" if task_type == "PPA_OPTIMIZATION" else "repair_plan")
             if not isinstance(repair_plan, Mapping):
                 raise AgentRuntimeError("FUNCTIONAL_REPAIR requires debugger repair_plan feedback")
@@ -409,7 +410,7 @@ GENERIC RULES
    to the amended contract. If existing RTL already conforms, return RTL_GENERATED
    with empty files/changed_modules, explicit satisfied contract_checks and FULL
    regression. This is not initial generation and never rewrite RTL merely for style.
-6. FUNCTIONAL_REPAIR may change only modules listed in
+6. FUNCTIONAL_REPAIR and SYNTHESIS_REPAIR may change only modules listed in
    feedback.repair_plan.affected_modules, must not change protected_modules or any
    frozen interface/test/reference behavior, and requires FULL regression.
 7. If authorized evidence cannot support a coherent patch, return REPAIR_BLOCKED; if

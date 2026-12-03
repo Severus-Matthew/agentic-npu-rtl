@@ -60,6 +60,12 @@ def _repair_exhausted_node(state: HardwareDesignState) -> dict[str, Any]:
     }
 
 
+def _synthesis_repair_exhausted_node(state):
+    return {'status': 'SYNTHESIS_REPAIR_BUDGET_EXHAUSTED',
+            'errors': ['Implementation repair budget exhausted; diagnostics retained'],
+            'history': [{'stage': 'synthesis_repair', 'status': 'BUDGET_EXHAUSTED'}]}
+
+
 def _tool_unavailable_node(state: HardwareDesignState) -> dict[str, Any]:
     return {
         "status": "VERIFICATION_TOOL_UNAVAILABLE",
@@ -143,6 +149,7 @@ def build_workflow_graph(
     add_node("final_report", final_report_node)
     add_node("diagnostic_probe", diagnostic_node)
     add_node("repair_exhausted", _repair_exhausted_node)
+    add_node("synthesis_repair_exhausted", _synthesis_repair_exhausted_node)
     add_node("tool_unavailable", _tool_unavailable_node)
     add_node("failed", _failed_node)
 
@@ -167,6 +174,7 @@ def build_workflow_graph(
     builder.add_conditional_edges("diagnostic_probe", safe_route(lambda state: "debugger"))
     builder.add_edge("final_report", END)
     builder.add_edge("repair_exhausted", "final_report")
+    builder.add_edge("synthesis_repair_exhausted", "final_report")
     builder.add_edge("tool_unavailable", "final_report")
     builder.add_edge("failed", "final_report")
     return builder.compile()
@@ -205,6 +213,7 @@ def main() -> None:
     parser.add_argument("--run-id")
     parser.add_argument("--max-architecture-revisions", type=int, default=12)
     parser.add_argument("--max-repair-iterations", type=int, default=7)
+    parser.add_argument('--max-synthesis-repair-iterations', type=int, default=3)
     parser.add_argument(
         "--architecture-dir",
         type=Path,
@@ -269,6 +278,8 @@ def main() -> None:
         raise ValueError("--max-architecture-revisions must be >= 0")
     if args.max_repair_iterations < 0:
         raise ValueError("--max-repair-iterations must be >= 0")
+    if args.max_synthesis_repair_iterations < 0:
+        raise ValueError('--max-synthesis-repair-iterations must be >= 0')
     if args.use_existing_rtl and not args.use_frozen_architecture:
         raise ValueError("--use-existing-rtl requires --use-frozen-architecture")
 
@@ -284,6 +295,8 @@ def main() -> None:
         "max_architecture_revisions": args.max_architecture_revisions,
         "rtl_task_type": "INITIAL_GENERATION",
         "repair_iteration": 0,
+        "synthesis_repair_iteration": 0,
+        "max_synthesis_repair_iterations": args.max_synthesis_repair_iterations,
         "repair_cycle_iteration": 0,
         "architecture_escalation": 0,
         "contract_review_revision": 0,
@@ -320,6 +333,8 @@ def main() -> None:
         initial["max_repair_iterations"] = min(
             int(saved.get("max_repair_iterations", 0)), args.max_repair_iterations
         )
+        initial['max_synthesis_repair_iterations'] = min(
+            int(saved.get('max_synthesis_repair_iterations', 3)), args.max_synthesis_repair_iterations)
         initial["max_verifier_revisions"] = min(
             int(saved.get("max_verifier_revisions", 0)), args.max_verifier_revisions
         )
@@ -362,7 +377,8 @@ def main() -> None:
 
     recursion_limit = (100 + (args.max_architecture_escalations + 1) *
                        (20 * args.max_repair_iterations + 10 * args.max_verifier_revisions +
-                        8 * args.max_contract_review_revisions) + 10 * args.max_ppa_iterations)
+                        8 * args.max_contract_review_revisions) + 10 * args.max_ppa_iterations +
+                       10 * args.max_synthesis_repair_iterations)
     final_state = graph.invoke(initial, {"recursion_limit": recursion_limit})
     print(
         json.dumps(
